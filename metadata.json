@@ -1,0 +1,6 @@
+{
+  "name": "Telegram Auto Backup",
+  "description": "Aplikasi pencadangan otomatis dan pemulihan file terenkripsi ke Telegram Bot pribadi dengan antarmuka Liquid Glass, verifikasi integritas SHA-256, pemecahan file besar, dan pemantauan log real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

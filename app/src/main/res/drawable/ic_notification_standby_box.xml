@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Ikon blok kotak / logo aplikasi untuk status notifikasi memindai / siaga -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5,3h14c1.1,0 2,0.9 2,2v14c0,1.1 -0.9,2 -2,2H5c-1.1,0 -2,-0.9 -2,-2V5c0,-1.1 0.9,-2 2,-2zM7,7v4h4V7H7zM13,7v4h4V7h-4zM7,13v4h4v-4H7zM13,13v4h4v-4h-4z" />
+</vector>

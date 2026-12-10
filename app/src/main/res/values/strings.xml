@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Telegram Auto Backup</string>
+    <string name="nav_home">Beranda</string>
+    <string name="nav_collection">Koleksi</string>
+    <string name="nav_activity">Aktivitas</string>
+    <string name="nav_settings">Pengaturan</string>
+    <string name="backup_now">Backup Sekarang</string>
+    <string name="scan_old_files">Pindai File Lama</string>
+    <string name="export_catalog">Ekspor Katalog</string>
+    <string name="import_catalog">Impor Katalog</string>
+    <string name="snapshot_telegram">Snapshot ke Telegram</string>
+    <string name="bot_not_configured">Belum Dikonfigurasi</string>
+    <string name="bot_connected">Terhubung &amp; Terverifikasi</string>
+    <string name="bot_needs_attention">Perlu Perhatian</string>
+    <string name="network_wifi_only">Wi-Fi Saja</string>
+    <string name="network_cellular_only">Data Seluler Saja</string>
+    <string name="network_both">Wi-Fi + Data Seluler</string>
+    <string name="music_notification_channel_name">Pemutar Musik Latar Belakang</string>
+    <string name="music_notification_preparing">Menyiapkan musik…</string>
+    <string name="music_previous_track">Lagu sebelumnya</string>
+    <string name="music_next_track">Lagu berikutnya</string>
+    <string name="music_play_track">Putar lagu</string>
+    <string name="music_pause_track">Jeda lagu</string>
+    <string name="music_shuffle_mode">Putar acak</string>
+    <string name="music_stop_playback">Hentikan pemutar musik</string>
+</resources>
