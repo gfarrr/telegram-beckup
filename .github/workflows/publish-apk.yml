@@ -69,12 +69,15 @@ jobs:
           RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
           DIRECT_URL="https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk"
 
+          APP_VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"(.*)".*/\1/' || echo "1.3.5")
+          APP_BUILD=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g' || echo "133")
+
           NOTES=$(printf '%s\n' \
             "Prebuilt debug APK validated from \`apk-distribution/app-debug.apk\`." \
             "" \
             "- **Application**: Telegram Auto Backup" \
             "- **Application ID**: \`com.gfarbeckup.dev\`" \
-            "- **Version**: \`1.3.1\` (versionCode \`131\`)" \
+            "- **Version**: \`${APP_VERSION}\` (versionCode \`${APP_BUILD}\`)" \
             "- **APK Size**: ${{ steps.verify.outputs.apk_human }} (${{ steps.verify.outputs.apk_bytes }} bytes)" \
             "- **SHA-256**: \`${{ steps.verify.outputs.apk_sha256 }}\`" \
             "- **Direct Download**: ${DIRECT_URL}"
