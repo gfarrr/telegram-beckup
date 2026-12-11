@@ -3,6 +3,7 @@ package com.example.media
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -13,7 +14,9 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
@@ -27,6 +30,8 @@ import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.SeekMap
 import com.example.ServiceLocator
 import com.example.backup.ProgressiveTelegramDataSource
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 
 @OptIn(UnstableApi::class)
 private class SeekMapCapturingExtractor(
@@ -47,9 +52,8 @@ private class SeekMapCapturingExtractor(
 
 /**
  * Memprioritaskan decoder referensi AOSP (`c2.android.*` lalu `omx.google.*`) di atas decoder
- * DSP/vendor pada seluruh format audio (`FLAC`, `AAC/M4A`, `MP3`, `Opus`, `Vorbis`, dll.)
- * agar terhindar dari distorsi/noise kasar seperti gesekan keras akibat bug HAL/DSP vendor saat
- * mode offload dimatikan, sambil tetap menyimpan seluruh decoder lain sebagai fallback.
+ * DSP/vendor pada fallback MediaCodec audio (`FLAC`, `AAC/M4A`, `MP3`, `Opus`, `Vorbis`, dll.)
+ * agar terhindar dari distorsi/noise kasar akibat bug HAL/DSP vendor saat offload dimatikan.
  */
 @OptIn(UnstableApi::class)
 internal fun sortPreferredAudioDecoders(decoders: List<MediaCodecInfo>): List<MediaCodecInfo> {
@@ -76,6 +80,13 @@ internal fun sortPreferredAudioDecoders(decoders: List<MediaCodecInfo>): List<Me
 internal fun sortPreferredFlacDecoders(decoders: List<MediaCodecInfo>): List<MediaCodecInfo> =
     sortPreferredAudioDecoders(decoders)
 
+internal fun isFfmpegAudioDecoderAvailableForRuntime(
+    isRobolectric: Boolean = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+): Boolean {
+    if (isRobolectric) return false
+    return runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
+}
+
 @OptIn(UnstableApi::class)
 fun createBackupExoPlayer(
     context: Context,
@@ -86,6 +97,89 @@ fun createBackupExoPlayer(
     itemIdProvider = { itemId },
     isVideo = isVideo
 )
+
+@OptIn(UnstableApi::class)
+internal fun createBackupRenderersFactory(
+    context: Context,
+    isRobolectric: Boolean = Build.FINGERPRINT.equals("robolectric", ignoreCase = true),
+    ffmpegAvailableOverride: Boolean? = null
+): DefaultRenderersFactory {
+    val appCtx = context.applicationContext
+    val safeAudioCodecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+        val raw = MediaCodecSelector.DEFAULT.getDecoderInfos(
+            mimeType,
+            requiresSecureDecoder,
+            requiresTunnelingDecoder
+        )
+        if (MimeTypes.isAudio(mimeType)) {
+            sortPreferredAudioDecoders(raw)
+        } else {
+            raw
+        }
+    }
+
+    return object : DefaultRenderersFactory(appCtx) {
+        override fun buildAudioRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            audioSink: AudioSink,
+            eventHandler: Handler,
+            eventListener: AudioRendererEventListener,
+            out: ArrayList<Renderer>
+        ) {
+            super.buildAudioRenderers(
+                context,
+                extensionRendererMode,
+                mediaCodecSelector,
+                enableDecoderFallback,
+                audioSink,
+                eventHandler,
+                eventListener,
+                out
+            )
+            // Prioritaskan FfmpegAudioRenderer untuk seluruh format audio (termasuk M4A ALAC/AAC,
+            // FLAC, MP3, Opus, Vorbis) agar decoding dan konversi ke PCM 16-bit terjadi bersih di
+            // libavcodec/libswresample tanpa melalui decoder vendor MediaCodec yang sering korup
+            // atau salah negosiasi bit-depth (yang menghasilkan noise keras/suara hujan deras).
+            // Video tetap memakai MediaCodecVideoRenderer hardware bawaan DefaultRenderersFactory.
+            val ffmpegAvailable = ffmpegAvailableOverride ?: isFfmpegAudioDecoderAvailableForRuntime(isRobolectric)
+            if (extensionRendererMode != EXTENSION_RENDERER_MODE_OFF && ffmpegAvailable) {
+                val insertIndex = if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER) {
+                    (out.size - 1).coerceAtLeast(0)
+                } else {
+                    out.size
+                }
+                out.add(insertIndex, FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
+            }
+        }
+
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean
+        ): AudioSink {
+            val bufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
+                .setTargetPcmBufferDurationUs(600_000)
+                .build()
+            val audioOutputProvider = androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider.Builder(context)
+                .setAudioTrackBufferSizeProvider(bufferSizeProvider)
+                .build()
+            return DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(false)
+                .setEnableAudioOutputPlaybackParameters(false)
+                .setAudioOutputProvider(audioOutputProvider)
+                .build()
+        }
+    }.apply {
+        setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        setEnableAudioFloatOutput(false)
+        setEnableAudioOutputPlaybackParameters(false)
+        setEnableDecoderFallback(true)
+        setMediaCodecSelector(safeAudioCodecSelector)
+    }
+}
 
 @OptIn(UnstableApi::class)
 fun createBackupExoPlayer(
@@ -141,45 +235,12 @@ fun createBackupExoPlayer(
         .setContentType(if (isVideo) C.AUDIO_CONTENT_TYPE_MOVIE else C.AUDIO_CONTENT_TYPE_MUSIC)
         .build()
 
-    val safeAudioCodecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-        val raw = MediaCodecSelector.DEFAULT.getDecoderInfos(
-            mimeType,
-            requiresSecureDecoder,
-            requiresTunnelingDecoder
-        )
-        if (MimeTypes.isAudio(mimeType)) {
-            sortPreferredAudioDecoders(raw)
-        } else {
-            raw
-        }
-    }
-
-    val renderersFactory = object : DefaultRenderersFactory(appCtx) {
-        override fun buildAudioSink(
-            context: Context,
-            enableFloatOutput: Boolean,
-            enableAudioTrackPlaybackParams: Boolean
-        ): AudioSink {
-            val bufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
-                .setTargetPcmBufferDurationUs(600_000)
-                .build()
-            val audioOutputProvider = androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider.Builder(context)
-                .setAudioTrackBufferSizeProvider(bufferSizeProvider)
-                .build()
-            return DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(false)
-                .setEnableAudioOutputPlaybackParameters(false)
-                .setAudioOutputProvider(audioOutputProvider)
-                .build()
-        }
-    }.apply {
-        setEnableAudioFloatOutput(false)
-        setEnableAudioOutputPlaybackParameters(false)
-        setEnableDecoderFallback(true)
-        setMediaCodecSelector(safeAudioCodecSelector)
-    }
-
     val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+    val renderersFactory = createBackupRenderersFactory(
+        context = appCtx,
+        isRobolectric = isRobolectric
+    )
+
     return ExoPlayer.Builder(appCtx, renderersFactory)
         .setMediaSourceFactory(ProgressiveMediaSource.Factory(progressiveFactory, extractorsFactory))
         .setLoadControl(loadControl)

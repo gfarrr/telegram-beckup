@@ -1161,5 +1161,36 @@ class BackgroundMusicPlayerTest {
             com.example.media.sortPreferredAudioDecoders(mp3Input).map { it.name }
         )
     }
+
+    @Test
+    fun `BackupExoPlayer places FfmpegAudioRenderer before MediaCodecAudioRenderer while keeping video MediaCodec hardware renderer`() {
+        val factoryWithFfmpeg = com.example.media.createBackupRenderersFactory(
+            context = context,
+            isRobolectric = false,
+            ffmpegAvailableOverride = true
+        )
+        val handler = android.os.Handler(Looper.getMainLooper())
+        val renderers = factoryWithFfmpeg.createRenderers(
+            handler,
+            object : androidx.media3.exoplayer.video.VideoRendererEventListener {},
+            object : androidx.media3.exoplayer.audio.AudioRendererEventListener {},
+            androidx.media3.exoplayer.text.TextOutput {},
+            androidx.media3.exoplayer.metadata.MetadataOutput {}
+        )
+        val audioRenderers = renderers.filter { it.trackType == androidx.media3.common.C.TRACK_TYPE_AUDIO }
+        val videoRenderers = renderers.filter { it.trackType == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+
+        assertTrue("Expected FfmpegAudioRenderer + fallback MediaCodecAudioRenderer", audioRenderers.size >= 2)
+        assertEquals("FfmpegAudioRenderer", audioRenderers.first().name)
+        assertTrue(
+            "Fallback MediaCodecAudioRenderer should follow FfmpegAudioRenderer",
+            audioRenderers.drop(1).any { it is androidx.media3.exoplayer.audio.MediaCodecAudioRenderer }
+        )
+        assertTrue(
+            "Video must keep MediaCodecVideoRenderer without FFmpeg video decoding",
+            videoRenderers.all { it is androidx.media3.exoplayer.video.MediaCodecVideoRenderer }
+        )
+        assertFalse(com.example.media.isFfmpegAudioDecoderAvailableForRuntime(isRobolectric = true))
+    }
 }
 
