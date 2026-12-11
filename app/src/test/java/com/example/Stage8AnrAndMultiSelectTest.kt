@@ -2083,6 +2083,72 @@ class Stage8AnrAndMultiSelectTest {
         }
     }
 
+    @Test
+    fun `MicroSD local file with stale sourceUri still opens locally without forcing Telegram download`() = runBlocking {
+        val sdVol = "9c33-6bbd"
+        val liveSdId = 9701L
+        val fileName = "microsd_local_photo.jpg"
+        val fileSize = 6_144L
+        Stage3FakeMediaStoreProvider.addMediaRow(
+            id = liveSdId,
+            displayName = fileName,
+            mimeType = "image/jpeg",
+            sizeBytes = fileSize,
+            dateAddedSec = 1_700_000_800L,
+            generationAdded = 70L,
+            isPending = 0,
+            createDiskFile = true,
+            volumeName = sdVol
+        )
+
+        orchestrator.externalVolumeNamesProvider = { setOf("external_primary", sdVol) }
+        try {
+            val staleSdPathItem = createSampleItem(
+                id = "item_microsd_stale",
+                sourceUri = "file:///storage/9C33-6BBD/DCIM/$fileName",
+                displayName = fileName,
+                mimeType = "image/jpeg",
+                category = BackupCategory.PHOTO.name,
+                status = JobStatus.COMPLETED,
+                sizeBytes = fileSize
+            )
+            db.backupDao().upsertItem(staleSdPathItem)
+
+            assertTrue(
+                "MicroSD file present on removable volume must report local present",
+                orchestrator.isOriginalLocalFilePresent(staleSdPathItem)
+            )
+
+            // No Telegram bot token is configured in tokenStore, so any fallback to cloud download would fail!
+            val prepResult = orchestrator.prepareItemForPreviewOrOpen(staleSdPathItem, isUserInteractive = true)
+            assertTrue(
+                "MicroSD local file must open directly without downloading from Telegram: ${prepResult.exceptionOrNull()}",
+                prepResult.isSuccess
+            )
+            val prepared = prepResult.getOrThrow()
+            assertFalse("MicroSD file must NOT be marked as streamed from Telegram", prepared.isStreamedFromTelegram)
+            assertEquals("content", prepared.uri.scheme)
+            assertTrue(
+                "Resolved URI should point to live MicroSD MediaStore entry ($liveSdId): ${prepared.uri}",
+                prepared.uri.toString().contains(sdVol) && prepared.uri.toString().endsWith("/$liveSdId")
+            )
+            assertEquals(
+                "Room sourceUri should heal to live readable MicroSD URI",
+                prepared.uri.toString(),
+                db.backupDao().getItemById(staleSdPathItem.id)?.sourceUri
+            )
+
+            // Deleting the file from the MicroSD volume must transition local presence to false
+            Stage3FakeMediaStoreProvider.removeMediaRow(liveSdId, deleteDiskFile = true)
+            assertFalse(
+                "Deleted MicroSD file must report local absent",
+                orchestrator.isOriginalLocalFilePresent(db.backupDao().getItemById(staleSdPathItem.id)!!)
+            )
+        } finally {
+            orchestrator.externalVolumeNamesProvider = null
+        }
+    }
+
     private fun createSampleItem(
         id: String,
         sourceUri: String,

@@ -189,46 +189,61 @@ object BackupMediaMetadataHelper {
         }.getOrNull()
     }
 
+    private fun resolveMediaStoreVolumeHint(sourceUri: Uri): String? {
+        val seg = sourceUri.pathSegments.firstOrNull()?.trim()?.lowercase()
+        if (seg.isNullOrBlank() || seg == "picker" || seg == "picker_get_content") return null
+        return seg
+    }
+
     private fun buildCandidateVideoUris(sourceUri: Uri?): List<Uri> {
         if (sourceUri == null) return emptyList()
-        val list = ArrayList<Uri>(2)
+        val list = LinkedHashSet<Uri>(4)
         list.add(sourceUri)
         val uriStr = sourceUri.toString()
         if (uriStr.contains("/file/", ignoreCase = true) && sourceUri.authority == MediaStore.AUTHORITY) {
             val id = extractNumericMediaStoreId(sourceUri)
             if (id != null) {
+                resolveMediaStoreVolumeHint(sourceUri)?.let { vol ->
+                    list.add(ContentUris.withAppendedId(MediaStore.Video.Media.getContentUri(vol), id))
+                }
                 list.add(ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id))
             }
         }
-        return list
+        return list.toList()
     }
 
     private fun buildCandidateImageUris(sourceUri: Uri?): List<Uri> {
         if (sourceUri == null) return emptyList()
-        val list = ArrayList<Uri>(2)
+        val list = LinkedHashSet<Uri>(4)
         list.add(sourceUri)
         val uriStr = sourceUri.toString()
         if (uriStr.contains("/file/", ignoreCase = true) && sourceUri.authority == MediaStore.AUTHORITY) {
             val id = extractNumericMediaStoreId(sourceUri)
             if (id != null) {
+                resolveMediaStoreVolumeHint(sourceUri)?.let { vol ->
+                    list.add(ContentUris.withAppendedId(MediaStore.Images.Media.getContentUri(vol), id))
+                }
                 list.add(ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id))
             }
         }
-        return list
+        return list.toList()
     }
 
     private fun buildCandidateAudioUris(sourceUri: Uri?): List<Uri> {
         if (sourceUri == null) return emptyList()
-        val list = ArrayList<Uri>(2)
+        val list = LinkedHashSet<Uri>(4)
         list.add(sourceUri)
         val uriStr = sourceUri.toString()
         if (uriStr.contains("/file/", ignoreCase = true) && sourceUri.authority == MediaStore.AUTHORITY) {
             val id = extractNumericMediaStoreId(sourceUri)
             if (id != null) {
+                resolveMediaStoreVolumeHint(sourceUri)?.let { vol ->
+                    list.add(ContentUris.withAppendedId(MediaStore.Audio.Media.getContentUri(vol), id))
+                }
                 list.add(ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id))
             }
         }
-        return list
+        return list.toList()
     }
 
     /**

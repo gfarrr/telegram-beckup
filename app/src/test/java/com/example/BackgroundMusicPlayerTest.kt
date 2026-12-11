@@ -1120,5 +1120,46 @@ class BackgroundMusicPlayerTest {
         composeTestRule.onNodeWithTag("btn_toggle_music_lyrics").performClick()
         composeTestRule.onNodeWithTag("btn_toggle_music_lyrics").assertIsDisplayed()
     }
+
+    @Test
+    fun `BackupExoPlayer sorts c2 android then OMX google ahead of vendor decoders for M4A AAC and MP3`() {
+        fun makeCodec(name: String, mime: String) =
+            androidx.media3.exoplayer.mediacodec.MediaCodecInfo.newInstance(
+                name,
+                mime,
+                mime,
+                null,
+                !name.startsWith("c2.android.") && !name.startsWith("OMX.google."),
+                name.startsWith("c2.android.") || name.startsWith("OMX.google."),
+                false,
+                false,
+                false
+            )
+
+        val aacInput = listOf(
+            makeCodec("c2.mtk.aac.decoder", androidx.media3.common.MimeTypes.AUDIO_AAC),
+            makeCodec("OMX.google.aac.decoder", androidx.media3.common.MimeTypes.AUDIO_AAC),
+            makeCodec("c2.qti.audio.decoder.aac", androidx.media3.common.MimeTypes.AUDIO_AAC),
+            makeCodec("c2.android.aac.decoder", androidx.media3.common.MimeTypes.AUDIO_AAC)
+        )
+        assertEquals(
+            listOf(
+                "c2.android.aac.decoder",
+                "OMX.google.aac.decoder",
+                "c2.mtk.aac.decoder",
+                "c2.qti.audio.decoder.aac"
+            ),
+            com.example.media.sortPreferredAudioDecoders(aacInput).map { it.name }
+        )
+
+        val mp3Input = listOf(
+            makeCodec("c2.unisoc.mp3.decoder", androidx.media3.common.MimeTypes.AUDIO_MPEG),
+            makeCodec("c2.android.mp3.decoder", androidx.media3.common.MimeTypes.AUDIO_MPEG)
+        )
+        assertEquals(
+            listOf("c2.android.mp3.decoder", "c2.unisoc.mp3.decoder"),
+            com.example.media.sortPreferredAudioDecoders(mp3Input).map { it.name }
+        )
+    }
 }
 

@@ -178,18 +178,27 @@ fun ActivityAndQueueScreen(
             }
     }
 
+    val activeStatusSignature = remember(activeTransfersMap) {
+        if (activeTransfersMap.isEmpty()) {
+            emptyMap()
+        } else {
+            activeTransfersMap.entries.associate { (id, prog) ->
+                id to (prog.operationType to prog.canonicalStatus)
+            }
+        }
+    }
+
     // Klasifikasikan item ke 5 kategori pemantauan transfer nyata dalam 1 pass O(N) tanpa alokasi berulang
-    val transferBuckets = remember(displayItems, activeTransfersMap) {
+    val transferBuckets = remember(displayItems, activeStatusSignature) {
         val uploads = ArrayList<BackupItemEntity>()
         val downloads = ArrayList<BackupItemEntity>()
         val waiting = ArrayList<BackupItemEntity>()
         val completed = ArrayList<BackupItemEntity>()
         val failed = ArrayList<BackupItemEntity>()
         for (item in displayItems) {
-            val live = activeTransfersMap[item.id]
+            val live = activeStatusSignature[item.id]
             if (live != null) {
-                val status = live.canonicalStatus
-                val op = live.operationType
+                val (op, status) = live
                 if (op == TransferOperationType.UPLOAD &&
                     (status == TransferCanonicalStatus.UPLOADING || status == TransferCanonicalStatus.VERIFYING)
                 ) {

@@ -164,6 +164,9 @@ interface BackupDao {
         updatedAt: Long = System.currentTimeMillis()
     )
 
+    @Query("UPDATE backup_items SET sourceUri = :sourceUri WHERE id = :id AND sourceUri NOT LIKE 'deleted_local://%'")
+    suspend fun updateSourceUri(id: String, sourceUri: String)
+
     @Query("DELETE FROM backup_items WHERE id = :id")
     suspend fun deleteItemById(id: String)
 
@@ -289,6 +292,9 @@ interface BackupDao {
 
     @Query("DELETE FROM saf_document_metadata WHERE docUri IN (:docUris)")
     suspend fun deleteSafMetadataByUris(docUris: List<String>)
+
+    @Query("SELECT * FROM saf_document_metadata WHERE LOWER(displayName) = LOWER(:displayName) AND (:sizeBytes <= 0 OR sizeBytes = :sizeBytes OR sizeKnown = 0) ORDER BY lastSeenAt DESC LIMIT 10")
+    fun findSafMetadataByNameAndSizeSync(displayName: String, sizeBytes: Long): List<SafDocumentMetadataEntity>
 
     @Query("DELETE FROM saf_document_metadata WHERE treeUri = :treeUri AND lastSeenAt < :olderThanMillis")
     suspend fun pruneStaleSafMetadataForTree(treeUri: String, olderThanMillis: Long)

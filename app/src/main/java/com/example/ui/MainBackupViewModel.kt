@@ -164,42 +164,42 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
         emitAll(prefs.settingsFlow)
     }
         .flowOn(kotlinx.coroutines.Dispatchers.IO)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BackupSettingsState())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, BackupSettingsState())
 
     val completedCount: StateFlow<Int> = observeDaoOnIo { it.observeCompletedCount() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), 0)
 
     val totalBackedUpBytes: StateFlow<Long> = observeDaoOnIo { it.observeTotalBackedUpBytes() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), 0L)
 
     val queuedCount: StateFlow<Int> = observeDaoOnIo { it.observeQueuedCount() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), 0)
 
     val activeCount: StateFlow<Int> = observeDaoOnIo { it.observeActiveCount() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), 0)
 
     val lastSuccessfulBackupTime: StateFlow<Long?> = observeDaoOnIo { it.observeLastSuccessfulBackupTime() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), null)
 
     val activeTransferProgress: StateFlow<ActiveTransferProgress?> = flow {
         val orch = withContext(kotlinx.coroutines.Dispatchers.IO) { locator.orchestrator }
         emitAll(orch.activeTransferFlow)
     }
         .flowOn(kotlinx.coroutines.Dispatchers.IO)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), null)
 
     val activeTransfersMap: StateFlow<Map<String, ActiveTransferProgress>> = flow {
         val orch = withContext(kotlinx.coroutines.Dispatchers.IO) { locator.orchestrator }
         emitAll(orch.activeTransfersMapFlow)
     }
         .flowOn(kotlinx.coroutines.Dispatchers.IO)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     val monitoredFolders: StateFlow<List<MonitoredFolderEntity>> = observeDaoOnIo { it.observeMonitoredFolders() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val recentLogs: StateFlow<List<ActivityLogEntity>> = observeDaoOnIo { it.observeRecentLogs() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val allItems: StateFlow<List<BackupItemEntity>> = observeDaoOnIo { it.observeAllItems() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -218,7 +218,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     }
         .flowOn(kotlinx.coroutines.Dispatchers.Default)
         .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     // Semua file media/dokumen di perangkat lokal (walau belum di-backup)
     private val _deviceMediaCandidates = MutableStateFlow<List<com.example.backup.MediaCandidateSummary>>(emptyList())
@@ -326,10 +326,13 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     )
     val networkSnapshot: StateFlow<ActiveNetworkSnapshot> = _networkSnapshot.asStateFlow()
 
-    private val _mediaPermissionState = MutableStateFlow(evaluateDetailedMediaPermissions())
+    private val initialPermissionState = evaluateDetailedMediaPermissions()
+    private val _mediaPermissionState = MutableStateFlow(initialPermissionState)
     val mediaPermissionState: StateFlow<MediaPermissionState> = _mediaPermissionState.asStateFlow()
 
-    private val _hasMediaPermissions = MutableStateFlow(checkMediaPermissionsGranted())
+    private val _hasMediaPermissions = MutableStateFlow(
+        computeMediaPermissionsGranted(initialPermissionState, settingsState.value)
+    )
     val hasMediaPermissions: StateFlow<Boolean> = _hasMediaPermissions.asStateFlow()
 
     private val _isBatteryOptimized = MutableStateFlow(false)
@@ -396,7 +399,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     private val localSyncMutex = kotlinx.coroutines.sync.Mutex()
 
     val systemDiagnostics: StateFlow<List<com.example.data.db.SystemDiagnosticEntity>> = observeDaoOnIo { it.observeRecentDiagnostics() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val systemMonitoringStatus: StateFlow<com.example.data.db.SystemMonitoringStatus> = combine(
         settingsState,
@@ -408,7 +411,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
         calculateMonitoringStatus(settings, perms, activeTransfers, qCount, netSnap)
     }
         .flowOn(kotlinx.coroutines.Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.data.db.SystemMonitoringStatus.MONITORING_CONFIGURED)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, com.example.data.db.SystemMonitoringStatus.MONITORING_CONFIGURED)
 
     fun calculateMonitoringStatus(
         settings: BackupSettingsState,
@@ -1227,13 +1230,55 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
-    fun refreshSystemAndBotState(rescanGallery: Boolean = true) {
+    @Volatile
+    private var lastLightweightSystemRefreshAtMs: Long = 0L
+
+    @Volatile
+    private var lastPreviewCacheRefreshAtMs: Long = 0L
+
+    fun onNavigationTabSelected(route: String) {
+        val now = System.currentTimeMillis()
+        when (route) {
+            "koleksi" -> {
+                refreshDeviceGalleryItems(force = false)
+            }
+            "pengaturan" -> {
+                if ((now - lastPreviewCacheRefreshAtMs) >= 10_000L) {
+                    refreshPreviewCacheSize()
+                }
+                refreshSystemAndBotStateLightweight(minIntervalMs = 10_000L)
+            }
+            "beranda" -> {
+                refreshSystemAndBotStateLightweight(minIntervalMs = 10_000L)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun refreshSystemAndBotStateLightweight(minIntervalMs: Long = 10_000L) {
+        val now = System.currentTimeMillis()
+        if ((now - lastLightweightSystemRefreshAtMs) < minIntervalMs) return
+        lastLightweightSystemRefreshAtMs = now
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val perms = evaluateDetailedMediaPermissions()
             _backupBotStatus.value = computeBotSummary(isBackupBot = true, allowBlockingIo = true)
             _loggingBotStatus.value = computeBotSummary(isBackupBot = false, allowBlockingIo = true)
             _networkSnapshot.value = locator.networkPolicyManager.getActiveNetworkSnapshot()
-            _mediaPermissionState.value = evaluateDetailedMediaPermissions()
-            _hasMediaPermissions.value = checkMediaPermissionsGranted()
+            _mediaPermissionState.value = perms
+            _hasMediaPermissions.value = computeMediaPermissionsGranted(perms, settingsState.value)
+            _isBatteryOptimized.value = checkIsBatteryOptimized()
+        }
+    }
+
+    fun refreshSystemAndBotState(rescanGallery: Boolean = true) {
+        lastLightweightSystemRefreshAtMs = System.currentTimeMillis()
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val perms = evaluateDetailedMediaPermissions()
+            _backupBotStatus.value = computeBotSummary(isBackupBot = true, allowBlockingIo = true)
+            _loggingBotStatus.value = computeBotSummary(isBackupBot = false, allowBlockingIo = true)
+            _networkSnapshot.value = locator.networkPolicyManager.getActiveNetworkSnapshot()
+            _mediaPermissionState.value = perms
+            _hasMediaPermissions.value = computeMediaPermissionsGranted(perms, settingsState.value)
             _isBatteryOptimized.value = checkIsBatteryOptimized()
         }
         refreshPreviewCacheSize()
@@ -1243,6 +1288,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun refreshPreviewCacheSize() {
+        lastPreviewCacheRefreshAtMs = System.currentTimeMillis()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             _previewCacheSizeBytes.value = locator.orchestrator.calculatePreviewCacheSizeBytes()
         }
@@ -1599,6 +1645,13 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
         settings: BackupSettingsState = settingsState.value
     ): Boolean {
         val perms = evaluateDetailedMediaPermissions()
+        return computeMediaPermissionsGranted(perms, settings)
+    }
+
+    private fun computeMediaPermissionsGranted(
+        perms: MediaPermissionState,
+        settings: BackupSettingsState
+    ): Boolean {
         val photosOk = !settings.backupPhotos || perms.canReadPhotos
         val videosOk = !settings.backupVideos || perms.canReadVideos
         val audioOrDocsOk = !settings.backupDocuments || perms.canReadAudio || perms.hasSafFoldersConfigured
@@ -1950,7 +2003,8 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             postMessage("Menyiapkan '${item.displayName}' untuk dibuka...")
             val res = locator.orchestrator.prepareItemForPreviewOrOpen(item)
-            res.onSuccess { prepared ->
+            res.onSuccess { rawPrepared ->
+                val prepared = locator.orchestrator.ensureShareablePreparedMedia(rawPrepared)
                 val launched = runCatching {
                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(prepared.uri, prepared.mimeType)
@@ -3140,8 +3194,18 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                     } else {
                         matchedDb.category
                     }
+                    val liveSourceUri = if (
+                        !matchedDb.sourceUri.startsWith("deleted_local://") &&
+                        matchedDb.sourceUri !in deletedLocalOnlyUris &&
+                        uriStr.isNotBlank()
+                    ) {
+                        uriStr
+                    } else {
+                        matchedDb.sourceUri
+                    }
                     tryAddOrUpdateItem(
                         matchedDb.copy(
+                            sourceUri = liveSourceUri,
                             category = resolvedCategory,
                             createdAt = effectiveCreated
                         )

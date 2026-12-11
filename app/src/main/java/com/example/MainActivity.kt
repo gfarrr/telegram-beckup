@@ -14,7 +14,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -44,16 +43,19 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,7 +78,6 @@ import com.example.ui.screens.InAppMediaPreviewDialog
 import com.example.ui.screens.LiquidMusicMiniPlayerBar
 import com.example.ui.screens.OldFilesApprovalDialog
 import com.example.ui.screens.SettingsScreen
-import com.example.ui.theme.LocalLowEndRenderMode
 import com.example.ui.theme.TelegramAutoBackupTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -185,12 +186,21 @@ private const val ROUTE_HOME = "beranda"
 private const val ROUTE_COLLECTION = "koleksi"
 private const val ROUTE_ACTIVITY = "aktivitas"
 private const val ROUTE_SETTINGS = "pengaturan"
+private val ALL_MAIN_ROUTES = listOf(ROUTE_HOME, ROUTE_COLLECTION, ROUTE_ACTIVITY, ROUTE_SETTINGS)
 
 @Composable
 fun TelegramAutoBackupApp(viewModel: MainBackupViewModel) {
     val context = LocalContext.current
-    val lowEndMode = LocalLowEndRenderMode.current
+    val focusManager = LocalFocusManager.current
     var currentRoute by rememberSaveable { mutableStateOf(ROUTE_HOME) }
+    var visitedRoutes by rememberSaveable(
+        stateSaver = listSaver(
+            save = { it.toList() },
+            restore = { it.toSet() }
+        )
+    ) {
+        mutableStateOf(setOf(ROUTE_HOME))
+    }
 
     val hasMediaPermissions by viewModel.hasMediaPermissions.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
@@ -201,11 +211,6 @@ fun TelegramAutoBackupApp(viewModel: MainBackupViewModel) {
             snackbarHostState.showSnackbar(msg)
             viewModel.dismissSnackbar()
         }
-    }
-
-    // BackHandler on secondary tabs returns to Home
-    BackHandler(enabled = currentRoute != ROUTE_HOME) {
-        currentRoute = ROUTE_HOME
     }
 
     val openMultipleDocumentsLauncher = rememberLauncherForActivityResult(
@@ -283,6 +288,74 @@ fun TelegramAutoBackupApp(viewModel: MainBackupViewModel) {
         }
     }
 
+    val onPickFilesAction = remember(openMultipleDocumentsLauncher) {
+        { openMultipleDocumentsLauncher.launch(arrayOf("*/*")) }
+    }
+    val onPickPhotosVideosAction = remember(pickVisualMediaLauncher) {
+        {
+            pickVisualMediaLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+            )
+        }
+    }
+    val onAddSafFolderAction = remember(openDocumentTreeLauncher) {
+        { openDocumentTreeLauncher.launch(null) }
+    }
+    val onExportCatalogAction = remember(exportCatalogLauncher) {
+        {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            exportCatalogLauncher.launch("gfar_telegram_catalog_$stamp.json")
+        }
+    }
+    val onImportCatalogAction = remember(importCatalogLauncher) {
+        { importCatalogLauncher.launch(arrayOf("application/json", "*/*")) }
+    }
+    val onRequestBatteryUnrestrictedAction = remember(context) {
+        {
+            val launched = runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                )
+            }.isSuccess
+            if (!launched) {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.fromParts("package", context.packageName, null)
+                        )
+                    )
+                }
+            }
+            Unit
+        }
+    }
+
+    val navigateToRoute: (String) -> Unit = remember(viewModel, focusManager) {
+        { route ->
+            if (route != currentRoute) {
+                focusManager.clearFocus(force = true)
+                if (currentRoute == ROUTE_COLLECTION && route != ROUTE_COLLECTION) {
+                    viewModel.clearCollectionSelection()
+                }
+                visitedRoutes = visitedRoutes + route
+                currentRoute = route
+                viewModel.onNavigationTabSelected(route)
+            }
+        }
+    }
+    val onNavigateToCollectionAction = remember(navigateToRoute) {
+        { navigateToRoute(ROUTE_COLLECTION) }
+    }
+    val onNavigateToActivityAction = remember(navigateToRoute) {
+        { navigateToRoute(ROUTE_ACTIVITY) }
+    }
+
+    // BackHandler on secondary tabs returns to Home
+    BackHandler(enabled = currentRoute != ROUTE_HOME) {
+        navigateToRoute(ROUTE_HOME)
+    }
+
     LiquidGlassBackdrop {
         Scaffold(
             containerColor = Color.Transparent,
@@ -296,85 +369,85 @@ fun TelegramAutoBackupApp(viewModel: MainBackupViewModel) {
                 AppBottomBarHost(
                     viewModel = viewModel,
                     currentRoute = currentRoute,
-                    onSelectRoute = { route ->
-                        if (route != ROUTE_COLLECTION) {
-                            viewModel.clearCollectionSelection()
-                        }
-                        viewModel.refreshSystemAndBotState(rescanGallery = route == ROUTE_COLLECTION)
-                        currentRoute = route
-                    }
+                    onSelectRoute = navigateToRoute
                 )
             }
         ) { innerPadding ->
-            Box(
+            CachedTabHost(
+                currentRoute = currentRoute,
+                visitedRoutes = visitedRoutes,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(top = innerPadding.calculateTopPadding())
-            ) {
-                val renderRoute: @Composable (String) -> Unit = { screen ->
-                    when (screen) {
-                        ROUTE_HOME -> HomeRoute(
-                            viewModel = viewModel,
-                            onPickFilesForBackup = { openMultipleDocumentsLauncher.launch(arrayOf("*/*")) },
-                            onPickPhotosVideosForBackup = {
-                                pickVisualMediaLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                )
-                            },
-                            onNavigateToCollection = { currentRoute = ROUTE_COLLECTION },
-                            onNavigateToActivity = { currentRoute = ROUTE_ACTIVITY },
-                            onRequestPermissions = requestMediaPermissionsAction,
-                            onRequestBatteryUnrestricted = {
-                                val launched = runCatching {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                    )
-                                }.isSuccess
-                                if (!launched) {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(
-                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                                android.net.Uri.fromParts("package", context.packageName, null)
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        )
+            ) { screen, isActive ->
+                when (screen) {
+                    ROUTE_HOME -> HomeRoute(
+                        viewModel = viewModel,
+                        onPickFilesForBackup = onPickFilesAction,
+                        onPickPhotosVideosForBackup = onPickPhotosVideosAction,
+                        onNavigateToCollection = onNavigateToCollectionAction,
+                        onNavigateToActivity = onNavigateToActivityAction,
+                        onRequestPermissions = requestMediaPermissionsAction,
+                        onRequestBatteryUnrestricted = onRequestBatteryUnrestrictedAction
+                    )
 
-                        ROUTE_COLLECTION -> CollectionRoute(
-                            viewModel = viewModel,
-                            onPickFilesToBackup = { openMultipleDocumentsLauncher.launch(arrayOf("*/*")) }
-                        )
+                    ROUTE_COLLECTION -> CollectionRoute(
+                        viewModel = viewModel,
+                        isTabActive = isActive,
+                        onPickFilesToBackup = onPickFilesAction
+                    )
 
-                        ROUTE_ACTIVITY -> ActivityRoute(viewModel = viewModel)
+                    ROUTE_ACTIVITY -> ActivityRoute(viewModel = viewModel)
 
-                        ROUTE_SETTINGS -> SettingsRoute(
-                            viewModel = viewModel,
-                            onAddSafFolder = { openDocumentTreeLauncher.launch(null) },
-                            onExportCatalog = {
-                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                                exportCatalogLauncher.launch("gfar_telegram_catalog_$stamp.json")
-                            },
-                            onImportCatalog = {
-                                importCatalogLauncher.launch(arrayOf("application/json", "*/*"))
-                            }
-                        )
-                    }
-                }
-
-                if (lowEndMode) {
-                    renderRoute(currentRoute)
-                } else {
-                    Crossfade(targetState = currentRoute, label = "main_nav_crossfade") { screen ->
-                        renderRoute(screen)
-                    }
+                    ROUTE_SETTINGS -> SettingsRoute(
+                        viewModel = viewModel,
+                        onAddSafFolder = onAddSafFolderAction,
+                        onExportCatalog = onExportCatalogAction,
+                        onImportCatalog = onImportCatalogAction
+                    )
                 }
             }
         }
 
         AppModalsHost(viewModel = viewModel)
+    }
+}
+
+@Composable
+private fun CachedTabHost(
+    currentRoute: String,
+    visitedRoutes: Set<String>,
+    modifier: Modifier = Modifier,
+    content: @Composable (route: String, isActive: Boolean) -> Unit
+) {
+    val activeRoutesList = remember(visitedRoutes, currentRoute) {
+        val effective = visitedRoutes + currentRoute
+        ALL_MAIN_ROUTES.filter { it in effective }
+    }
+    Layout(
+        content = {
+            activeRoutesList.forEach { route ->
+                val isActive = route == currentRoute
+                key(route) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (isActive) Modifier else Modifier.clearAndSetSemantics { })
+                    ) {
+                        content(route, isActive)
+                    }
+                }
+            }
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val activeIndex = activeRoutesList.indexOf(currentRoute)
+        val activePlaceable = measurables.getOrNull(activeIndex)?.measure(constraints)
+        val width = activePlaceable?.width ?: constraints.maxWidth
+        val height = activePlaceable?.height ?: constraints.maxHeight
+        layout(width, height) {
+            activePlaceable?.place(0, 0)
+        }
     }
 }
 
@@ -387,8 +460,16 @@ private fun AppBottomBarHost(
     val completedCount by viewModel.completedCount.collectAsStateWithLifecycle()
     val queuedCount by viewModel.queuedCount.collectAsStateWithLifecycle()
     val activeCount by viewModel.activeCount.collectAsStateWithLifecycle()
-    val musicState by viewModel.backgroundMusicState.collectAsStateWithLifecycle()
-    val activeModalPreview by viewModel.inAppMediaPreview.collectAsStateWithLifecycle()
+    val hasActiveMusicSession by remember(viewModel) {
+        viewModel.backgroundMusicState
+            .map { it.hasActiveSession }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val isMediaPreviewOpen by remember(viewModel) {
+        viewModel.inAppMediaPreview
+            .map { it != null }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     val navItems = remember(queuedCount, activeCount, completedCount) {
         listOf(
@@ -423,20 +504,11 @@ private fun AppBottomBarHost(
 
     Column(modifier = Modifier.fillMaxWidth()) {
         AnimatedVisibility(
-            visible = musicState.hasActiveSession && activeModalPreview == null,
+            visible = hasActiveMusicSession && !isMediaPreviewOpen,
             enter = fadeIn() + slideInVertically { fullHeight -> fullHeight / 2 },
             exit = fadeOut() + slideOutVertically { fullHeight -> fullHeight / 2 }
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                LiquidMusicMiniPlayerBar(
-                    musicState = musicState,
-                    onOpenPlayer = viewModel::reopenActiveMusicPlayer,
-                    onTogglePlayPause = viewModel::toggleBackgroundMusicPlayPause,
-                    onNextTrack = viewModel::skipToNextMusicTrack,
-                    onStopPlayback = viewModel::stopBackgroundMusicPlayback
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-            }
+            AppMiniPlayerHost(viewModel = viewModel)
         }
 
         LiquidGlassBottomBar(
@@ -444,6 +516,21 @@ private fun AppBottomBarHost(
             selectedRoute = currentRoute,
             onSelect = onSelectRoute
         )
+    }
+}
+
+@Composable
+private fun AppMiniPlayerHost(viewModel: MainBackupViewModel) {
+    val musicState by viewModel.backgroundMusicState.collectAsStateWithLifecycle()
+    Column(modifier = Modifier.fillMaxWidth()) {
+        LiquidMusicMiniPlayerBar(
+            musicState = musicState,
+            onOpenPlayer = viewModel::reopenActiveMusicPlayer,
+            onTogglePlayPause = viewModel::toggleBackgroundMusicPlayPause,
+            onNextTrack = viewModel::skipToNextMusicTrack,
+            onStopPlayback = viewModel::stopBackgroundMusicPlayback
+        )
+        Spacer(modifier = Modifier.height(4.dp))
     }
 }
 
@@ -499,6 +586,7 @@ private fun HomeRoute(
 @Composable
 private fun CollectionRoute(
     viewModel: MainBackupViewModel,
+    isTabActive: Boolean,
     onPickFilesToBackup: () -> Unit
 ) {
     val catalogItems by viewModel.filteredCatalogItems.collectAsStateWithLifecycle()
@@ -525,7 +613,7 @@ private fun CollectionRoute(
         onViewDetailClick = viewModel::openItemDetail,
         onDeleteClick = viewModel::requestDeleteCollectionItem,
         onPickFilesToBackup = onPickFilesToBackup,
-        isMultiSelectMode = isMultiSelectMode,
+        isMultiSelectMode = isMultiSelectMode && isTabActive,
         selectedItemIds = selectedItemIds,
         onEnterMultiSelect = viewModel::enterCollectionMultiSelectWithItem,
         onToggleItemSelection = viewModel::toggleCollectionItemSelection,
@@ -627,48 +715,16 @@ private fun AppModalsHost(viewModel: MainBackupViewModel) {
     val selectedDetailItem by viewModel.selectedDetailItem.collectAsStateWithLifecycle()
     val selectedDetailParts by viewModel.selectedDetailParts.collectAsStateWithLifecycle()
     val inAppMediaPreview by viewModel.inAppMediaPreview.collectAsStateWithLifecycle()
-    val musicState by viewModel.backgroundMusicState.collectAsStateWithLifecycle()
     val itemPendingDelete by viewModel.itemPendingDelete.collectAsStateWithLifecycle()
     val itemsPendingBatchDelete by viewModel.itemsPendingBatchDelete.collectAsStateWithLifecycle()
 
-    val previewItemId = inAppMediaPreview?.item?.id
-    val livePreviewTransferProgress by remember(previewItemId) {
-        viewModel.activeTransfersMap
-            .map { map -> previewItemId?.let { map[it] } }
-            .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = null)
-
-    InAppMediaPreviewDialog(
-        state = inAppMediaPreview,
-        isCloudOnly = inAppMediaPreview?.item?.let {
-            it.id in missingLocalItemIds ||
-                it.sourceUri.startsWith("deleted_local://") ||
-                it.sourceUri.isBlank()
-        } == true,
-        liveTransferProgress = livePreviewTransferProgress,
-        sharedMusicPlayer = if (inAppMediaPreview?.isAudio == true) viewModel.getSharedMusicExoPlayer() else null,
-        musicHasPreviousTrack = musicState.hasPrevious,
-        musicHasNextTrack = musicState.hasNext,
-        musicQueuePositionLabel = musicState.queuePositionLabel,
-        musicAutoAdvanceEnabled = musicState.autoAdvanceEnabled,
-        musicShuffleEnabled = musicState.shuffleEnabled,
-        musicIsPlaying = musicState.isPlaying,
-        musicDurationMs = musicState.durationMs,
-        musicCoverPalette = musicState.coverPalette,
-        onMusicPreviousTrack = viewModel::skipToPreviousMusicTrack,
-        onMusicNextTrack = viewModel::skipToNextMusicTrack,
-        onMusicTogglePlayPause = viewModel::toggleBackgroundMusicPlayPause,
-        onMusicToggleAutoAdvance = viewModel::toggleMusicAutoAdvance,
-        onMusicToggleShuffle = viewModel::toggleMusicShuffle,
-        onMusicStopPlayback = viewModel::stopBackgroundMusicPlayback,
-        onDownloadToDevice = viewModel::restoreItem,
-        onBackupItemNow = viewModel::backupSingleCollectionItem,
-        onOpenWithExternalApp = viewModel::openItemWithThirdPartyApp,
-        onOpenDetails = viewModel::openItemDetail,
-        onDeleteItem = viewModel::requestDeleteCollectionItem,
-        onSeekRequestToFraction = viewModel::requestMediaPreviewSeek,
-        onDismiss = viewModel::closeInAppMediaPreview
-    )
+    if (inAppMediaPreview != null) {
+        InAppMediaPreviewHost(
+            viewModel = viewModel,
+            inAppMediaPreview = inAppMediaPreview,
+            missingLocalItemIds = missingLocalItemIds
+        )
+    }
 
     BotPairingDialog(
         state = pairingDialogState,
@@ -721,3 +777,84 @@ private fun AppModalsHost(viewModel: MainBackupViewModel) {
         onDismiss = viewModel::dismissBatchDeleteDialog
     )
 }
+
+@Composable
+private fun InAppMediaPreviewHost(
+    viewModel: MainBackupViewModel,
+    inAppMediaPreview: com.example.ui.InAppMediaPreviewState?,
+    missingLocalItemIds: Set<String>
+) {
+    val activePreview = inAppMediaPreview ?: return
+    val previewItemId = activePreview.item.id
+    val livePreviewTransferProgress by remember(previewItemId) {
+        viewModel.activeTransfersMap
+            .map { map -> map[previewItemId] }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = null)
+
+    val musicUiControls = if (activePreview.isAudio) {
+        val controls by remember(viewModel) {
+            viewModel.backgroundMusicState
+                .map { st ->
+                    MusicPreviewControlsSnapshot(
+                        hasPrevious = st.hasPrevious,
+                        hasNext = st.hasNext,
+                        queuePositionLabel = st.queuePositionLabel,
+                        autoAdvanceEnabled = st.autoAdvanceEnabled,
+                        shuffleEnabled = st.shuffleEnabled,
+                        isPlaying = st.isPlaying,
+                        durationMs = st.durationMs,
+                        coverPalette = st.coverPalette
+                    )
+                }
+                .distinctUntilChanged()
+        }.collectAsStateWithLifecycle(initialValue = MusicPreviewControlsSnapshot())
+        controls
+    } else {
+        null
+    }
+
+    InAppMediaPreviewDialog(
+        state = activePreview,
+        isCloudOnly = activePreview.item.let {
+            it.id in missingLocalItemIds ||
+                it.sourceUri.startsWith("deleted_local://") ||
+                it.sourceUri.isBlank()
+        },
+        liveTransferProgress = livePreviewTransferProgress,
+        sharedMusicPlayer = if (activePreview.isAudio) viewModel.getSharedMusicExoPlayer() else null,
+        musicHasPreviousTrack = musicUiControls?.hasPrevious ?: false,
+        musicHasNextTrack = musicUiControls?.hasNext ?: false,
+        musicQueuePositionLabel = musicUiControls?.queuePositionLabel,
+        musicAutoAdvanceEnabled = musicUiControls?.autoAdvanceEnabled ?: true,
+        musicShuffleEnabled = musicUiControls?.shuffleEnabled ?: false,
+        musicIsPlaying = musicUiControls?.isPlaying,
+        musicDurationMs = musicUiControls?.durationMs ?: 0L,
+        musicCoverPalette = musicUiControls?.coverPalette,
+        onMusicPreviousTrack = viewModel::skipToPreviousMusicTrack,
+        onMusicNextTrack = viewModel::skipToNextMusicTrack,
+        onMusicTogglePlayPause = viewModel::toggleBackgroundMusicPlayPause,
+        onMusicToggleAutoAdvance = viewModel::toggleMusicAutoAdvance,
+        onMusicToggleShuffle = viewModel::toggleMusicShuffle,
+        onMusicStopPlayback = viewModel::stopBackgroundMusicPlayback,
+        onDownloadToDevice = viewModel::restoreItem,
+        onBackupItemNow = viewModel::backupSingleCollectionItem,
+        onOpenWithExternalApp = viewModel::openItemWithThirdPartyApp,
+        onOpenDetails = viewModel::openItemDetail,
+        onDeleteItem = viewModel::requestDeleteCollectionItem,
+        onSeekRequestToFraction = viewModel::requestMediaPreviewSeek,
+        onDismiss = viewModel::closeInAppMediaPreview
+    )
+}
+
+@androidx.compose.runtime.Immutable
+private data class MusicPreviewControlsSnapshot(
+    val hasPrevious: Boolean = false,
+    val hasNext: Boolean = false,
+    val queuePositionLabel: String? = null,
+    val autoAdvanceEnabled: Boolean = true,
+    val shuffleEnabled: Boolean = false,
+    val isPlaying: Boolean = false,
+    val durationMs: Long = 0L,
+    val coverPalette: com.example.media.CoverThemePalette? = null
+)

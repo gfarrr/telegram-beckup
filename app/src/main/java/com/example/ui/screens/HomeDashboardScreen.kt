@@ -7,11 +7,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -307,24 +305,18 @@ fun HomeDashboardScreen(
         // Dual Bot Connection Cards (Backup Bot & Logging Bot) — symmetrical height
         item {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Max),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 BotStatusMiniCard(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                    modifier = Modifier.weight(1f),
                     title = "Backup Bot",
                     summary = backupBot,
                     testTag = "card_backup_bot",
                     onClick = { onOpenBotConfig(true) }
                 )
                 BotStatusMiniCard(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                    modifier = Modifier.weight(1f),
                     title = "Logging Bot",
                     summary = loggingBot,
                     testTag = "card_logging_bot",
@@ -430,24 +422,18 @@ fun HomeDashboardScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Max),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     StatMetricCard(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
+                        modifier = Modifier.weight(1f),
                         icon = Icons.Default.CloudDone,
                         label = "Total File Tercadangkan",
                         value = "$completedCount File",
                         accentColor = glass.statusSuccess
                     )
                     StatMetricCard(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
+                        modifier = Modifier.weight(1f),
                         icon = Icons.Default.Storage,
                         label = "Total Ukuran Backup",
                         value = BackupAndRestoreOrchestrator.formatBytes(totalBackedUpBytes),
@@ -455,15 +441,11 @@ fun HomeDashboardScreen(
                     )
                 }
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Max),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     StatMetricCard(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
+                        modifier = Modifier.weight(1f),
                         icon = Icons.Default.CloudSync,
                         label = "Antrean / Diproses",
                         value = "$queuedCount Antre • $activeCount Aktif",
@@ -477,9 +459,7 @@ fun HomeDashboardScreen(
                         }
                     }
                     StatMetricCard(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
+                        modifier = Modifier.weight(1f),
                         icon = Icons.Default.History,
                         label = "Backup Berhasil Terakhir",
                         value = formattedLastBackup,
@@ -584,6 +564,7 @@ private fun BotStatusMiniCard(
             text = summary.detailNote,
             style = MaterialTheme.typography.bodySmall,
             color = glass.textSecondary,
+            minLines = 2,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
@@ -637,6 +618,7 @@ private fun StatMetricCard(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = glass.textSecondary,
+            minLines = 2,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )

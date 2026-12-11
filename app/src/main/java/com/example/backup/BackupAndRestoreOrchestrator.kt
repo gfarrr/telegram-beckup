@@ -1,7 +1,9 @@
 package com.example.backup
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.res.AssetFileDescriptor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -18,6 +20,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Size
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.FileProvider
 import com.example.data.db.BackupCategory
 import com.example.data.db.BackupDao
@@ -343,6 +346,15 @@ class BackupAndRestoreOrchestrator(
     private val lastProgressiveUiEmitMillis = ConcurrentHashMap<String, Long>()
     private val _progressiveStreamMap = MutableStateFlow<Map<String, ProgressiveStreamState>>(emptyMap())
     val progressiveStreamMapFlow: StateFlow<Map<String, ProgressiveStreamState>> = _progressiveStreamMap.asStateFlow()
+
+    @VisibleForTesting
+    internal var externalVolumeNamesProvider: (() -> Set<String>)? = null
+
+    private data class ResolvedLocalMediaSource(
+        val uri: Uri,
+        val localFile: File? = null,
+        val resolvedFromFallback: Boolean = false
+    )
 
     fun getProgressiveMediaSession(itemId: String): ProgressiveMediaSession? = activeProgressiveSessions[itemId]
 
@@ -3690,11 +3702,38 @@ class BackupAndRestoreOrchestrator(
             )
         }
 
-        // 2. Periksa apakah file sumber asli (sourceUri) masih tersedia di perangkat lokal (berlaku juga untuk file yang belum di-backup)
-        val sourceUri = if (!item.sourceUri.startsWith("deleted_local://") && item.sourceUri.isNotBlank()) {
-            runCatching { Uri.parse(item.sourceUri) }.getOrNull()
+        // 2. Periksa apakah file sumber asli masih tersedia di perangkat lokal (termasuk volume MicroSD / SAF)
+        val fallbackUriHint = if (!targetItem.sourceUri.startsWith("deleted_local://") &&
+            targetItem.sourceUri.isNotBlank() &&
+            targetItem.sourceUri != item.sourceUri
+        ) {
+            runCatching { Uri.parse(targetItem.sourceUri) }.getOrNull()
         } else null
-        if (sourceUri != null) {
+        val deletedLocalOnlyUris = runCatching {
+            preferences.getSnapshot().deletedLocalOnlyUris
+        }.getOrDefault(emptySet())
+        val isMarkedDeletedLocally = item.sourceUri.startsWith("deleted_local://") ||
+            item.sourceUri in deletedLocalOnlyUris ||
+            (fallbackUriHint != null && fallbackUriHint.toString() in deletedLocalOnlyUris)
+        val resolvedLocal = if (!isMarkedDeletedLocally) {
+            resolveLocalMediaSource(
+                item = item,
+                fallbackUriHint = fallbackUriHint,
+                requireStreamOpen = true,
+                preferContentUriForUnsharedFiles = true
+            )
+        } else null
+
+        if (resolvedLocal != null) {
+            val resolvedUri = resolvedLocal.uri
+            val directLocalFile = resolvedLocal.localFile
+            if (resolvedLocal.resolvedFromFallback &&
+                !item.id.startsWith("device_") &&
+                resolvedUri.toString() != item.sourceUri
+            ) {
+                runCatching { dao.updateSourceUri(item.id, resolvedUri.toString()) }
+            }
+
             val isPhotoVideoOrMusic = item.category == BackupCategory.PHOTO.name ||
                 item.category == BackupCategory.VIDEO.name ||
                 item.category == BackupCategory.MUSIC.name ||
@@ -3702,78 +3741,85 @@ class BackupAndRestoreOrchestrator(
                 descriptor.supportsVisualThumbnail
 
             // Jika foto/video/musik dengan content:// URI masih bisa dibuka langsung, gunakan secara instan tanpa salin ulang
-            if (isPhotoVideoOrMusic && sourceUri.scheme == "content") {
-                val canOpenDirectly = runCatching {
-                    context.contentResolver.openInputStream(sourceUri)?.use { true } ?: false
-                }.getOrDefault(false)
-                if (canOpenDirectly) {
-                    if (isVideo || isAudio) {
-                        publishProgressiveStreamState(
-                            ProgressiveStreamState(
-                                itemId = item.id,
-                                bufferedBytes = item.sizeBytes.coerceAtLeast(1L),
-                                totalBytes = item.sizeBytes.coerceAtLeast(1L),
-                                bufferedFraction = 1f,
-                                bufferedDurationSeconds = maxOf(requiredBufferSeconds, 60),
-                                requiredBufferSeconds = requiredBufferSeconds,
-                                isPlaybackReady = true,
-                                isBuffering = false,
-                                streamFile = null,
-                                streamUri = sourceUri,
-                                isCompleted = true
-                            )
-                        )
-                    }
-                    return@withContext Result.success(
-                        PreparedCollectionMedia(
-                            item = item,
-                            uri = sourceUri,
-                            mimeType = effectiveMime,
-                            localCacheFile = null,
-                            isStreamedFromTelegram = false
+            if (isPhotoVideoOrMusic && resolvedUri.scheme == "content") {
+                if (isVideo || isAudio) {
+                    publishProgressiveStreamState(
+                        ProgressiveStreamState(
+                            itemId = item.id,
+                            bufferedBytes = item.sizeBytes.coerceAtLeast(1L),
+                            totalBytes = item.sizeBytes.coerceAtLeast(1L),
+                            bufferedFraction = 1f,
+                            bufferedDurationSeconds = maxOf(requiredBufferSeconds, 60),
+                            requiredBufferSeconds = requiredBufferSeconds,
+                            isPlaybackReady = true,
+                            isBuffering = false,
+                            streamFile = directLocalFile,
+                            streamUri = resolvedUri,
+                            isCompleted = true
                         )
                     )
                 }
+                return@withContext Result.success(
+                    PreparedCollectionMedia(
+                        item = item.copy(sourceUri = resolvedUri.toString()),
+                        uri = resolvedUri,
+                        mimeType = effectiveMime,
+                        localCacheFile = directLocalFile,
+                        isStreamedFromTelegram = false
+                    )
+                )
             }
 
             // Jika skema file:// lokal masih ada di perangkat dan merupakan foto/vidio/musik, buka langsung tanpa salin ganda!
-            if (isPhotoVideoOrMusic && sourceUri.scheme == "file") {
-                val directLocalFile = sourceUri.path?.let { File(it) }
-                if (directLocalFile != null && directLocalFile.exists() && directLocalFile.length() > 0L) {
-                    val providerUri = wrapFileWithProvider(directLocalFile)
-                    if (isVideo || isAudio) {
-                        publishProgressiveStreamState(
-                            ProgressiveStreamState(
-                                itemId = item.id,
-                                bufferedBytes = directLocalFile.length(),
-                                totalBytes = directLocalFile.length(),
-                                bufferedFraction = 1f,
-                                bufferedDurationSeconds = maxOf(requiredBufferSeconds, 60),
-                                requiredBufferSeconds = requiredBufferSeconds,
-                                isPlaybackReady = true,
-                                isBuffering = false,
-                                streamFile = directLocalFile,
-                                streamUri = providerUri,
-                                isCompleted = true
-                            )
-                        )
-                    }
-                    return@withContext Result.success(
-                        PreparedCollectionMedia(
-                            item = item,
-                            uri = providerUri,
-                            mimeType = effectiveMime,
-                            localCacheFile = directLocalFile,
-                            isStreamedFromTelegram = false
+            if (isPhotoVideoOrMusic && resolvedUri.scheme == "file" &&
+                directLocalFile != null && directLocalFile.exists() && directLocalFile.length() > 0L && directLocalFile.canRead()
+            ) {
+                val providerUri = wrapFileWithProvider(directLocalFile)
+                if (isVideo || isAudio) {
+                    publishProgressiveStreamState(
+                        ProgressiveStreamState(
+                            itemId = item.id,
+                            bufferedBytes = directLocalFile.length(),
+                            totalBytes = directLocalFile.length(),
+                            bufferedFraction = 1f,
+                            bufferedDurationSeconds = maxOf(requiredBufferSeconds, 60),
+                            requiredBufferSeconds = requiredBufferSeconds,
+                            isPlaybackReady = true,
+                            isBuffering = false,
+                            streamFile = directLocalFile,
+                            streamUri = providerUri,
+                            isCompleted = true
                         )
                     )
                 }
+                return@withContext Result.success(
+                    PreparedCollectionMedia(
+                        item = item,
+                        uri = providerUri,
+                        mimeType = effectiveMime,
+                        localCacheFile = directLocalFile,
+                        isStreamedFromTelegram = false
+                    )
+                )
             }
 
-            // Untuk kategori FILE (dibuka aplikasi pihak ke-3), salin ke cache FileProvider secara atomik
+            // Untuk kategori FILE (dibuka aplikasi pihak ke-3), jika sudah berupa content:// MediaStore/SAF gunakan langsung,
+            // atau salin ke cache FileProvider secara atomik jika masih file:// di luar cakupan FileProvider.
+            if (resolvedUri.scheme == "content") {
+                return@withContext Result.success(
+                    PreparedCollectionMedia(
+                        item = item.copy(sourceUri = resolvedUri.toString()),
+                        uri = resolvedUri,
+                        mimeType = effectiveMime,
+                        localCacheFile = directLocalFile,
+                        isStreamedFromTelegram = false
+                    )
+                )
+            }
+
             val tempLocalCopyFile = File(previewDir, "${safeFileName}.local_tmp_${System.nanoTime()}")
             val copiedFromLocal = runCatching {
-                IntegrityChecker.openOriginalInputStream(context, sourceUri)?.use { input ->
+                IntegrityChecker.openOriginalInputStream(context, resolvedUri)?.use { input ->
                     FileOutputStream(tempLocalCopyFile).use { output ->
                         input.copyTo(output, 64 * 1024)
                     }
@@ -4298,17 +4344,66 @@ class BackupAndRestoreOrchestrator(
         }
     }
 
-    private fun wrapFileWithProvider(file: File): Uri {
+    private fun wrapFileWithProviderOrNull(file: File): Uri? {
         return runCatching {
             FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 file
             )
-        }.getOrElse {
-            Uri.fromFile(file)
-        }
+        }.getOrNull()
     }
+
+    private fun wrapFileWithProvider(file: File): Uri {
+        return wrapFileWithProviderOrNull(file) ?: Uri.fromFile(file)
+    }
+
+    /**
+     * Memastikan URI yang dikirim ke aplikasi pihak ketiga (`Intent.ACTION_VIEW`) selalu berupa
+     * `content://` yang dapat diberi `FLAG_GRANT_READ_URI_PERMISSION` (mencegah `FileUriExposedException`
+     * untuk file lokal dari MicroSD yang berada di luar cakupan `file_paths.xml`).
+     */
+    suspend fun ensureShareablePreparedMedia(prepared: PreparedCollectionMedia): PreparedCollectionMedia =
+        withContext(Dispatchers.IO) {
+            if (!prepared.uri.scheme.equals("file", ignoreCase = true)) {
+                return@withContext prepared
+            }
+            val sourceFile = prepared.localCacheFile ?: prepared.uri.path?.let { File(it) }
+            if (sourceFile != null && sourceFile.exists() && sourceFile.isFile && sourceFile.length() > 0L) {
+                wrapFileWithProviderOrNull(sourceFile)?.let { wrapped ->
+                    return@withContext prepared.copy(uri = wrapped)
+                }
+            }
+            val safeFileName = prepared.item.displayName.substringAfterLast('/').substringAfterLast('\\')
+                .ifBlank { "item_${prepared.item.id}" }
+            val previewDir = File(context.cacheDir, "collection_preview/${prepared.item.id}").apply { mkdirs() }
+            val cachedPreviewFile = File(previewDir, safeFileName)
+            val tempFile = File(previewDir, "${safeFileName}.share_tmp_${System.nanoTime()}")
+            val copied = runCatching {
+                IntegrityChecker.openOriginalInputStream(context, prepared.uri)?.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, 64 * 1024)
+                    }
+                    if (tempFile.exists() && tempFile.length() > 0L) {
+                        if (!tempFile.renameTo(cachedPreviewFile)) {
+                            tempFile.copyTo(cachedPreviewFile, overwrite = true)
+                            tempFile.delete()
+                        }
+                        cachedPreviewFile.exists() && cachedPreviewFile.length() > 0L
+                    } else {
+                        false
+                    }
+                } ?: false
+            }.getOrDefault(false)
+            if (!copied) {
+                runCatching { tempFile.delete() }
+                return@withContext prepared
+            }
+            prepared.copy(
+                uri = wrapFileWithProvider(cachedPreviewFile),
+                localCacheFile = cachedPreviewFile
+            )
+        }
 
     /**
      * Mencari rekaman item backup beserta daftar bagian Telegram (`backup_parts`) yang lengkap
@@ -4797,60 +4892,393 @@ class BackupAndRestoreOrchestrator(
         return null
     }
 
-    /**
-     * Memeriksa apakah file ASLI masih ada di penyimpanan lokal perangkat (mengabaikan cache pratinjau internal).
-     * Digunakan untuk membedakan item "Lokal + Cloud" vs "Hanya di Cloud".
-     */
-    fun isOriginalLocalFilePresent(item: BackupItemEntity): Boolean {
-        if (item.sourceUri.startsWith("deleted_local://") || item.sourceUri.isBlank()) {
-            return false
-        }
-        val uri = runCatching { Uri.parse(item.sourceUri) }.getOrNull() ?: return false
-        if (uri.scheme == "file") {
-            val f = uri.path?.let { File(it) }
-            return f != null && f.exists() && f.length() > 0L
-        }
-        try {
-            val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
-            if (afd != null) {
-                return afd.use { descriptor ->
-                    val len = descriptor.length
-                    val stat = runCatching { descriptor.parcelFileDescriptor.statSize }.getOrDefault(-1L)
-                    len > 0L || stat > 0L || len < 0L
+    private fun extractVolumeHintFromUri(uri: Uri?): String? {
+        if (uri == null) return null
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            val authority = uri.authority?.lowercase().orEmpty()
+            if (authority == MediaStore.AUTHORITY) {
+                val firstSeg = uri.pathSegments.firstOrNull()?.trim()?.lowercase()
+                if (!firstSeg.isNullOrBlank() &&
+                    firstSeg != "external" &&
+                    firstSeg != "picker" &&
+                    firstSeg != "picker_get_content"
+                ) {
+                    return firstSeg
                 }
             }
-        } catch (_: java.io.FileNotFoundException) {
-            return false
-        } catch (_: Throwable) {
-            // Lanjutkan ke fallback InputStream / DocumentsContract di bawah
+            if (authority == "com.android.externalstorage.documents") {
+                val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+                    ?: runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+                val vol = docId?.substringBefore(':', "")?.trim()?.lowercase()
+                if (!vol.isNullOrBlank() && vol != "primary" && vol != "home") {
+                    return vol
+                }
+            }
+        } else if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path.orEmpty()
+            if (path.startsWith("/storage/")) {
+                val seg = path.removePrefix("/storage/").substringBefore('/').trim().lowercase()
+                if (seg.isNotBlank() && seg != "emulated" && seg != "self") {
+                    return seg
+                }
+            }
         }
-        val streamOpened = try {
-            context.contentResolver.openInputStream(uri)?.use { true } ?: false
-        } catch (_: java.io.FileNotFoundException) {
-            return false
-        } catch (_: Throwable) {
-            false
-        }
-        if (streamOpened) return true
+        return null
+    }
 
-        val authority = uri.authority?.lowercase().orEmpty()
-        if (authority.contains("documents") || DocumentsContract.isDocumentUri(context, uri)) {
-            return try {
-                val projection = arrayOf(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_SIZE
-                )
-                context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
-                    if (!cursor.moveToFirst()) return@use false
-                    val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                    val docSize = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
-                    docSize != 0L
-                } ?: false
+    private fun resolveQueryableMediaStoreVolumes(preferredVolumeHint: String? = null): List<String> {
+        val volumes = LinkedHashSet<String>()
+        val cleanHint = preferredVolumeHint?.trim()?.lowercase()
+        if (!cleanHint.isNullOrBlank() &&
+            cleanHint != "external" &&
+            cleanHint != "picker" &&
+            cleanHint != "picker_get_content"
+        ) {
+            volumes.add(cleanHint)
+        }
+        volumes.add("external")
+        val secondaryVolumes = externalVolumeNamesProvider?.invoke()
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { MediaStore.getExternalVolumeNames(context) }.getOrDefault(emptySet())
+            } else {
+                emptySet()
+            }
+        secondaryVolumes
+            .map { it.trim().lowercase() }
+            .filter {
+                it.isNotBlank() &&
+                    it != "external" &&
+                    it != MediaStore.VOLUME_EXTERNAL_PRIMARY.lowercase()
+            }
+            .sorted()
+            .forEach { volumes.add(it) }
+        return volumes.toList()
+    }
+
+    private fun buildVolumeAwareMediaStoreCandidates(
+        uri: Uri,
+        descriptor: UniversalFileDescriptor
+    ): List<Uri> {
+        if (!uri.scheme.equals("content", ignoreCase = true) || uri.authority != MediaStore.AUTHORITY) {
+            return listOf(uri)
+        }
+        val mediaId = uri.lastPathSegment?.toLongOrNull()?.takeIf { it > 0L } ?: return listOf(uri)
+        val rawVolume = uri.pathSegments.firstOrNull()?.trim()?.lowercase()
+        if (rawVolume.isNullOrBlank() || rawVolume == "picker" || rawVolume == "picker_get_content") {
+            return listOf(uri)
+        }
+        val candidates = LinkedHashSet<Uri>(6)
+        candidates.add(uri)
+        when (descriptor.backupCategory) {
+            BackupCategory.MUSIC -> {
+                candidates.add(ContentUris.withAppendedId(MediaStore.Audio.Media.getContentUri(rawVolume), mediaId))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    candidates.add(ContentUris.withAppendedId(MediaStore.Downloads.getContentUri(rawVolume), mediaId))
+                }
+            }
+            BackupCategory.VIDEO -> {
+                candidates.add(ContentUris.withAppendedId(MediaStore.Video.Media.getContentUri(rawVolume), mediaId))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    candidates.add(ContentUris.withAppendedId(MediaStore.Downloads.getContentUri(rawVolume), mediaId))
+                }
+            }
+            BackupCategory.PHOTO -> {
+                candidates.add(ContentUris.withAppendedId(MediaStore.Images.Media.getContentUri(rawVolume), mediaId))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    candidates.add(ContentUris.withAppendedId(MediaStore.Downloads.getContentUri(rawVolume), mediaId))
+                }
+            }
+            BackupCategory.FILE -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    candidates.add(ContentUris.withAppendedId(MediaStore.Downloads.getContentUri(rawVolume), mediaId))
+                }
+                candidates.add(ContentUris.withAppendedId(MediaStore.Audio.Media.getContentUri(rawVolume), mediaId))
+                candidates.add(ContentUris.withAppendedId(MediaStore.Video.Media.getContentUri(rawVolume), mediaId))
+                candidates.add(ContentUris.withAppendedId(MediaStore.Images.Media.getContentUri(rawVolume), mediaId))
+            }
+        }
+        candidates.add(ContentUris.withAppendedId(MediaStore.Files.getContentUri(rawVolume), mediaId))
+        return candidates.toList()
+    }
+
+    private fun canReadUriBytesOrDescriptor(uri: Uri, requireStreamOpen: Boolean): Boolean {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val f = uri.path?.let { File(it) } ?: return false
+            if (!f.exists() || !f.isFile || f.length() <= 0L || !f.canRead()) return false
+            return runCatching {
+                FileInputStream(f).use { it.read() != -1 }
+            }.getOrDefault(false)
+        }
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            if (!requireStreamOpen) {
+                try {
+                    val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
+                    if (afd != null) {
+                        val validAfd = afd.use { descriptor ->
+                            val len = descriptor.length
+                            val stat = runCatching { descriptor.parcelFileDescriptor.statSize }.getOrDefault(-1L)
+                            len > 0L || stat > 0L || len == AssetFileDescriptor.UNKNOWN_LENGTH
+                        }
+                        if (validAfd) return true
+                    }
+                } catch (_: java.io.FileNotFoundException) {
+                    return false
+                } catch (_: Throwable) {
+                    // Lanjutkan ke pengecekan openInputStream di bawah
+                }
+            }
+            val streamOpened = try {
+                context.contentResolver.openInputStream(uri)?.use { true } ?: false
+            } catch (_: java.io.FileNotFoundException) {
+                false
             } catch (_: Throwable) {
                 false
             }
+            if (streamOpened) return true
+
+            if (requireStreamOpen) {
+                val afdOpened = try {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        afd.length > 0L ||
+                            runCatching { afd.parcelFileDescriptor.statSize }.getOrDefault(-1L) > 0L ||
+                            afd.length == AssetFileDescriptor.UNKNOWN_LENGTH
+                    } ?: false
+                } catch (_: Throwable) {
+                    false
+                }
+                if (afdOpened) return true
+            }
         }
         return false
+    }
+
+    private fun buildVolumeOrderedMediaCollections(
+        volumeName: String,
+        descriptor: UniversalFileDescriptor
+    ): List<Uri> {
+        val collections = ArrayList<Uri>(5)
+        when (descriptor.backupCategory) {
+            BackupCategory.MUSIC -> {
+                collections.add(MediaStore.Audio.Media.getContentUri(volumeName))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    collections.add(MediaStore.Downloads.getContentUri(volumeName))
+                }
+                collections.add(MediaStore.Files.getContentUri(volumeName))
+                collections.add(MediaStore.Video.Media.getContentUri(volumeName))
+                collections.add(MediaStore.Images.Media.getContentUri(volumeName))
+            }
+            BackupCategory.VIDEO -> {
+                collections.add(MediaStore.Video.Media.getContentUri(volumeName))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    collections.add(MediaStore.Downloads.getContentUri(volumeName))
+                }
+                collections.add(MediaStore.Files.getContentUri(volumeName))
+                collections.add(MediaStore.Images.Media.getContentUri(volumeName))
+                collections.add(MediaStore.Audio.Media.getContentUri(volumeName))
+            }
+            BackupCategory.PHOTO -> {
+                collections.add(MediaStore.Images.Media.getContentUri(volumeName))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    collections.add(MediaStore.Downloads.getContentUri(volumeName))
+                }
+                collections.add(MediaStore.Files.getContentUri(volumeName))
+                collections.add(MediaStore.Video.Media.getContentUri(volumeName))
+                collections.add(MediaStore.Audio.Media.getContentUri(volumeName))
+            }
+            BackupCategory.FILE -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    collections.add(MediaStore.Downloads.getContentUri(volumeName))
+                }
+                collections.add(MediaStore.Files.getContentUri(volumeName))
+                collections.add(MediaStore.Audio.Media.getContentUri(volumeName))
+                collections.add(MediaStore.Video.Media.getContentUri(volumeName))
+                collections.add(MediaStore.Images.Media.getContentUri(volumeName))
+            }
+        }
+        return collections
+    }
+
+    private fun queryReadableMediaStoreUriByNameAndSize(
+        displayName: String,
+        sizeBytes: Long,
+        preferredVolumeHint: String?,
+        descriptor: UniversalFileDescriptor,
+        requireStreamOpen: Boolean
+    ): Uri? {
+        val cleanName = displayName.trim()
+        if (cleanName.isBlank()) return null
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE
+        )
+        val selection = if (sizeBytes > 0L) {
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.SIZE} = ?"
+        } else {
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+        }
+        val args = if (sizeBytes > 0L) {
+            arrayOf(cleanName, sizeBytes.toString())
+        } else {
+            arrayOf(cleanName)
+        }
+        val volumes = resolveQueryableMediaStoreVolumes(preferredVolumeHint)
+        for (vol in volumes) {
+            val collections = buildVolumeOrderedMediaCollections(vol, descriptor)
+            for (collectionUri in collections) {
+                val foundId = runCatching {
+                    context.contentResolver.query(collectionUri, projection, selection, args, null)?.use { cursor ->
+                        val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                        val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                        val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                        if (idCol >= 0) {
+                            while (cursor.moveToNext()) {
+                                val rowName = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol) else cleanName
+                                val rowSize = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else sizeBytes
+                                if (!rowName.equals(cleanName, ignoreCase = true)) continue
+                                if (sizeBytes > 0L && rowSize != sizeBytes) continue
+                                if (sizeBytes <= 0L && rowSize <= 0L) continue
+                                val rowId = cursor.getLong(idCol)
+                                if (rowId > 0L) {
+                                    val candidateUri = ContentUris.withAppendedId(collectionUri, rowId)
+                                    if (canReadUriBytesOrDescriptor(candidateUri, requireStreamOpen)) {
+                                        return@use candidateUri
+                                    }
+                                }
+                            }
+                        }
+                        null
+                    }
+                }.getOrNull()
+                if (foundId != null) {
+                    return foundId
+                }
+            }
+        }
+        return null
+    }
+
+    private fun queryReadableSafMetadataUriByNameAndSize(
+        displayName: String,
+        sizeBytes: Long,
+        requireStreamOpen: Boolean
+    ): Uri? {
+        val cleanName = displayName.trim()
+        if (cleanName.isBlank()) return null
+        val matches = runCatching {
+            dao.findSafMetadataByNameAndSizeSync(cleanName, sizeBytes)
+        }.getOrDefault(emptyList())
+        for (meta in matches) {
+            val docUri = runCatching { Uri.parse(meta.docUri) }.getOrNull() ?: continue
+            if (canReadUriBytesOrDescriptor(docUri, requireStreamOpen)) {
+                return docUri
+            }
+        }
+        return null
+    }
+
+    private fun resolveLocalMediaSource(
+        item: BackupItemEntity,
+        fallbackUriHint: Uri? = null,
+        requireStreamOpen: Boolean = false,
+        preferContentUriForUnsharedFiles: Boolean = false
+    ): ResolvedLocalMediaSource? {
+        if (item.sourceUri.startsWith("deleted_local://")) {
+            return null
+        }
+        val descriptor = UniversalFileFormatResolver.resolve(item.displayName, item.mimeType)
+        val rawUris = LinkedHashSet<Uri>(2)
+        if (item.sourceUri.isNotBlank()) {
+            runCatching { Uri.parse(item.sourceUri) }.getOrNull()?.let { rawUris.add(it) }
+        }
+        if (fallbackUriHint != null && !fallbackUriHint.toString().startsWith("deleted_local://")) {
+            rawUris.add(fallbackUriHint)
+        }
+        if (rawUris.isEmpty()) return null
+
+        var deferredReadableExternalFile: ResolvedLocalMediaSource? = null
+        var firstVolumeHint: String? = null
+
+        for (rawUri in rawUris) {
+            if (firstVolumeHint == null) {
+                firstVolumeHint = extractVolumeHintFromUri(rawUri)
+            }
+            if (rawUri.scheme.equals("file", ignoreCase = true)) {
+                val localFile = rawUri.path?.let { File(it) }
+                if (localFile != null && canReadUriBytesOrDescriptor(rawUri, requireStreamOpen)) {
+                    val isCoveredByFileProvider = wrapFileWithProviderOrNull(localFile) != null
+                    if (!preferContentUriForUnsharedFiles || isCoveredByFileProvider) {
+                        return ResolvedLocalMediaSource(
+                            uri = rawUri,
+                            localFile = localFile,
+                            resolvedFromFallback = rawUri.toString() != item.sourceUri
+                        )
+                    } else if (deferredReadableExternalFile == null) {
+                        deferredReadableExternalFile = ResolvedLocalMediaSource(
+                            uri = rawUri,
+                            localFile = localFile,
+                            resolvedFromFallback = rawUri.toString() != item.sourceUri
+                        )
+                    }
+                }
+            } else if (rawUri.scheme.equals("content", ignoreCase = true)) {
+                val candidates = buildVolumeAwareMediaStoreCandidates(rawUri, descriptor)
+                for (candidateUri in candidates) {
+                    if (canReadUriBytesOrDescriptor(candidateUri, requireStreamOpen)) {
+                        return ResolvedLocalMediaSource(
+                            uri = candidateUri,
+                            localFile = null,
+                            resolvedFromFallback = candidateUri.toString() != item.sourceUri
+                        )
+                    }
+                }
+            }
+        }
+
+        // Fallback lintas volume MediaStore (termasuk MicroSD) & metadata SAF berdasarkan nama + ukuran file
+        val mediaStoreFallback = queryReadableMediaStoreUriByNameAndSize(
+            displayName = item.displayName,
+            sizeBytes = item.sizeBytes,
+            preferredVolumeHint = firstVolumeHint,
+            descriptor = descriptor,
+            requireStreamOpen = requireStreamOpen
+        )
+        if (mediaStoreFallback != null) {
+            return ResolvedLocalMediaSource(
+                uri = mediaStoreFallback,
+                localFile = deferredReadableExternalFile?.localFile,
+                resolvedFromFallback = mediaStoreFallback.toString() != item.sourceUri
+            )
+        }
+
+        val safFallback = queryReadableSafMetadataUriByNameAndSize(
+            displayName = item.displayName,
+            sizeBytes = item.sizeBytes,
+            requireStreamOpen = requireStreamOpen
+        )
+        if (safFallback != null) {
+            return ResolvedLocalMediaSource(
+                uri = safFallback,
+                localFile = deferredReadableExternalFile?.localFile,
+                resolvedFromFallback = safFallback.toString() != item.sourceUri
+            )
+        }
+
+        return deferredReadableExternalFile
+    }
+
+    /**
+     * Memeriksa apakah file ASLI masih ada di penyimpanan lokal perangkat (mengabaikan cache pratinjau internal).
+     * Mendukung volume penyimpanan sekunder (MicroSD) MediaStore, SAF, dan resolusi fallback nama + ukuran.
+     * Digunakan untuk membedakan item "Lokal + Cloud" vs "Hanya di Cloud".
+     */
+    fun isOriginalLocalFilePresent(item: BackupItemEntity): Boolean {
+        return resolveLocalMediaSource(
+            item = item,
+            fallbackUriHint = null,
+            requireStreamOpen = false,
+            preferContentUriForUnsharedFiles = false
+        ) != null
     }
 
     /**
@@ -4884,21 +5312,20 @@ class BackupAndRestoreOrchestrator(
 
         val validCachedPreviewFile = getValidCompletedPreviewCacheFile(item)
 
-        val resolvedLocalFile: File? = when {
+        val directExplicitOrCache: File? = when {
             explicitSourceFile != null && explicitSourceFile.exists() && explicitSourceFile.length() > 0L -> explicitSourceFile
             validCachedPreviewFile != null -> validCachedPreviewFile
-            item.sourceUri.startsWith("file://") -> {
-                val f = Uri.parse(item.sourceUri).path?.let { File(it) }
-                if (f != null && f.exists() && f.length() > 0L) f else null
-            }
             else -> null
         }
-
-        val sourceUri = if (!item.sourceUri.startsWith("deleted_local://") && item.sourceUri.isNotBlank()) {
+        val resolvedLocal = if (directExplicitOrCache == null) {
+            resolveLocalMediaSource(item = item, requireStreamOpen = false)
+        } else null
+        val resolvedLocalFile: File? = directExplicitOrCache ?: resolvedLocal?.localFile
+        val sourceUri: Uri? = resolvedLocal?.uri ?: if (!item.sourceUri.startsWith("deleted_local://") && item.sourceUri.isNotBlank()) {
             runCatching { Uri.parse(item.sourceUri) }.getOrNull()
         } else null
 
-        val canReadUri = if (resolvedLocalFile != null) {
+        val canReadUri = if (resolvedLocalFile != null || resolvedLocal != null) {
             true
         } else if (sourceUri != null) {
             runCatching {
@@ -5229,7 +5656,17 @@ class BackupAndRestoreOrchestrator(
      * di latar belakang apabila file asli di perangkat telah dihapus — bahkan sebelum pengguna menekan file tersebut.
      */
     suspend fun ensureCollectionCoverAndPreview(targetItem: BackupItemEntity): File? = withContext(Dispatchers.IO) {
-        val item = dao.getItemById(targetItem.id) ?: targetItem
+        val dbItem = dao.getItemById(targetItem.id)
+        val item = if (dbItem != null &&
+            !dbItem.sourceUri.startsWith("deleted_local://") &&
+            targetItem.sourceUri.isNotBlank() &&
+            !targetItem.sourceUri.startsWith("deleted_local://") &&
+            dbItem.sourceUri != targetItem.sourceUri
+        ) {
+            dbItem.copy(sourceUri = targetItem.sourceUri)
+        } else {
+            dbItem ?: targetItem
+        }
         val descriptor = UniversalFileFormatResolver.resolve(item.displayName, item.mimeType)
         val isVisual = item.category == BackupCategory.PHOTO.name ||
             item.category == BackupCategory.VIDEO.name ||

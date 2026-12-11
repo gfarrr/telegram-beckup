@@ -524,6 +524,7 @@ fun CollectionScreen(
     var isGridView by remember { mutableStateOf(true) }
     var selectedStatusFilter by remember { mutableStateOf(CollectionStatusFilter.ALL) }
 
+    var isPreparingInitialSnapshot by remember { mutableStateOf(items.size > 15) }
     var snapshot by remember {
         mutableStateOf(
             if (items.size <= 15) {
@@ -542,6 +543,7 @@ fun CollectionScreen(
                 buildCollectionSnapshot(items, missingLocalItemIds, selectedStatusFilter, isGridView)
             }
         }
+        isPreparingInitialSnapshot = false
     }
 
     val backedUpCount = snapshot.backedUpCount
@@ -871,7 +873,16 @@ fun CollectionScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        if (flattenedRows.isEmpty()) {
+        if (flattenedRows.isEmpty() && isPreparingInitialSnapshot && items.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 110.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = glass.accentCyan)
+            }
+        } else if (flattenedRows.isEmpty()) {
             // Empty State
             Box(
                 modifier = Modifier

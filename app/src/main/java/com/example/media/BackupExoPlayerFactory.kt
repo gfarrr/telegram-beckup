@@ -46,20 +46,35 @@ private class SeekMapCapturingExtractor(
 }
 
 /**
- * Memprioritaskan decoder referensi AOSP (`c2.android.flac.decoder` / `OMX.google.flac.decoder`)
- * di atas decoder DSP/vendor pada format FLAC untuk menghindari noise/kresek (prepet-prepet)
- * akibat bug driver vendor pada sebagian file FLAC 24-bit / sample rate tinggi, sambil tetap
- * menyimpan seluruh decoder lain sebagai fallback.
+ * Memprioritaskan decoder referensi AOSP (`c2.android.*` lalu `omx.google.*`) di atas decoder
+ * DSP/vendor pada seluruh format audio (`FLAC`, `AAC/M4A`, `MP3`, `Opus`, `Vorbis`, dll.)
+ * agar terhindar dari distorsi/noise kasar seperti gesekan keras akibat bug HAL/DSP vendor saat
+ * mode offload dimatikan, sambil tetap menyimpan seluruh decoder lain sebagai fallback.
  */
 @OptIn(UnstableApi::class)
-internal fun sortPreferredFlacDecoders(decoders: List<MediaCodecInfo>): List<MediaCodecInfo> {
+internal fun sortPreferredAudioDecoders(decoders: List<MediaCodecInfo>): List<MediaCodecInfo> {
     if (decoders.size <= 1) return decoders
-    val (preferred, others) = decoders.partition { info ->
+    val c2Android = ArrayList<MediaCodecInfo>(decoders.size)
+    val omxGoogle = ArrayList<MediaCodecInfo>(decoders.size)
+    val others = ArrayList<MediaCodecInfo>(decoders.size)
+    for (info in decoders) {
         val lower = info.name.lowercase()
-        lower.startsWith("c2.android.") || lower.startsWith("omx.google.")
+        when {
+            lower.startsWith("c2.android.") -> c2Android.add(info)
+            lower.startsWith("omx.google.") -> omxGoogle.add(info)
+            else -> others.add(info)
+        }
     }
-    return if (preferred.isNotEmpty()) preferred + others else decoders
+    return if (c2Android.isNotEmpty() || omxGoogle.isNotEmpty()) {
+        c2Android + omxGoogle + others
+    } else {
+        decoders
+    }
 }
+
+@OptIn(UnstableApi::class)
+internal fun sortPreferredFlacDecoders(decoders: List<MediaCodecInfo>): List<MediaCodecInfo> =
+    sortPreferredAudioDecoders(decoders)
 
 @OptIn(UnstableApi::class)
 fun createBackupExoPlayer(
@@ -126,14 +141,14 @@ fun createBackupExoPlayer(
         .setContentType(if (isVideo) C.AUDIO_CONTENT_TYPE_MOVIE else C.AUDIO_CONTENT_TYPE_MUSIC)
         .build()
 
-    val flacSafeCodecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+    val safeAudioCodecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
         val raw = MediaCodecSelector.DEFAULT.getDecoderInfos(
             mimeType,
             requiresSecureDecoder,
             requiresTunnelingDecoder
         )
-        if (mimeType.equals(MimeTypes.AUDIO_FLAC, ignoreCase = true)) {
-            sortPreferredFlacDecoders(raw)
+        if (MimeTypes.isAudio(mimeType)) {
+            sortPreferredAudioDecoders(raw)
         } else {
             raw
         }
@@ -152,16 +167,16 @@ fun createBackupExoPlayer(
                 .setAudioTrackBufferSizeProvider(bufferSizeProvider)
                 .build()
             return DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableFloatOutput(false)
                 .setEnableAudioOutputPlaybackParameters(false)
                 .setAudioOutputProvider(audioOutputProvider)
                 .build()
         }
     }.apply {
-        setEnableAudioFloatOutput(!isVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+        setEnableAudioFloatOutput(false)
         setEnableAudioOutputPlaybackParameters(false)
         setEnableDecoderFallback(true)
-        setMediaCodecSelector(flacSafeCodecSelector)
+        setMediaCodecSelector(safeAudioCodecSelector)
     }
 
     val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
