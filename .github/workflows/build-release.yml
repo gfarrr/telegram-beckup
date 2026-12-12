@@ -52,7 +52,7 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode --ignore-garbage > my-upload-key.jks
           if [ ! -s my-upload-key.jks ]; then
             echo "::error::my-upload-key.jks kosong setelah decode KEYSTORE_BASE64."
             exit 1
