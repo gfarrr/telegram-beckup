@@ -132,7 +132,6 @@ jobs:
           NOTES=$(printf '%s\n' \
             "Rilis **Telegram Auto Backup v${APP_VERSION} (Build ${APP_BUILD})** — APK release bertanda tangan resmi (signed)." \
             "" \
-            "> **Penting:** APK ini ditandatangani dengan kunci signing baru, berbeda dari APK debug sebelumnya. Kalau kamu sudah memasang versi debug, **uninstall dulu versi debug-nya**, baru install APK release ini. Update berikutnya akan memakai kunci yang sama." \
             "" \
             "- **Application**: Telegram Auto Backup" \
             "- **Application ID**: \`com.gfarbeckup.dev\`" \
