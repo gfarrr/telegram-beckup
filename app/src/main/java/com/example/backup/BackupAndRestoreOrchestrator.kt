@@ -3936,6 +3936,7 @@ class BackupAndRestoreOrchestrator(
         val priorityPartIndex = AtomicInteger(-1)
         val seekCursorPartIndex = AtomicInteger(-1)
         val seekPartChannel = kotlinx.coroutines.channels.Channel<Int>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val partSeekOffsetChannels = ConcurrentHashMap<Int, kotlinx.coroutines.channels.Channel<Long>>()
         val streamUri = ProgressiveTelegramDataSource.buildStreamUri(item.id)
 
         val downloadedPartsByIndex = ConcurrentHashMap<Int, File>()
@@ -3948,8 +3949,7 @@ class BackupAndRestoreOrchestrator(
             val sizeValid = part.partSizeBytes <= 0L || partFile.length() == part.partSizeBytes
             if (okMarker.exists() && partFile.exists() && partFile.length() > 0L && sizeValid) {
                 val cachedLen = partFile.length()
-                slot?.downloadedBytes = cachedLen
-                slot?.isCompleted = true
+                slot?.markCompleted(cachedLen)
                 downloadedPartsByIndex[part.partIndex] = partFile
                 bytesPerPart[part.partIndex] = cachedLen
             } else {
@@ -3970,6 +3970,8 @@ class BackupAndRestoreOrchestrator(
                         requestedOffset >= s.startOffset && requestedOffset < end
                     }
                     if (targetSlot != null && !targetSlot.isCompleted) {
+                        val localOff = (requestedOffset - targetSlot.startOffset).coerceAtLeast(0L)
+                        partSeekOffsetChannels[targetSlot.partIndex]?.trySend(localOff)
                         seekCursorPartIndex.set(targetSlot.partIndex)
                         priorityPartIndex.set(targetSlot.partIndex)
                         seekPartChannel.trySend(targetSlot.partIndex)
@@ -3981,9 +3983,7 @@ class BackupAndRestoreOrchestrator(
                 val preBufferedTotal = bytesPerPart.values.sum().coerceIn(0L, totalExpectedBytes)
                 val preBufferedFraction = session.calibratedBufferedFraction()
                 val preReady = preBufferedBytes >= initialBufferThresholdBytes || preBufferedTotal >= totalExpectedBytes
-                val preSec = (preBufferedFraction * estimatedTotalSeconds).toInt().let { computed ->
-                    if (preReady) maxOf(computed, requiredBufferSeconds) else computed
-                }
+                val preSec = (preBufferedFraction * estimatedTotalSeconds).toInt().coerceAtLeast(0)
                 publishProgressiveStreamState(
                     ProgressiveStreamState(
                         itemId = item.id,
@@ -4025,9 +4025,16 @@ class BackupAndRestoreOrchestrator(
             }
 
             val uiEmitLock = Any()
-            fun emitLiveDownloadProgress(partIndex: Int, partBytes: Long, forceEmit: Boolean = false) {
+            fun emitLiveDownloadProgress(
+                partIndex: Int,
+                partBytes: Long,
+                forceEmit: Boolean = false,
+                notifySessionLinear: Boolean = true
+            ) {
                 bytesPerPart[partIndex] = partBytes
-                mediaSession?.onPartProgress(partIndex, partBytes)
+                if (notifySessionLinear) {
+                    mediaSession?.onPartProgress(partIndex, partBytes)
+                }
                 val totalDownloadedNow = bytesPerPart.values.sum().coerceIn(0L, totalExpectedBytes)
                 val contiguousNow = mediaSession?.currentContiguousAvailableBytes() ?: totalDownloadedNow
                 val now = System.currentTimeMillis()
@@ -4050,9 +4057,7 @@ class BackupAndRestoreOrchestrator(
                     val liveFraction = mediaSession?.calibratedBufferedFraction() ?: if (totalExpectedBytes > 0L) {
                         (contiguousNow.toFloat() / totalExpectedBytes.toFloat()).coerceIn(0f, 1f)
                     } else 0f
-                    val bufferedSecs = (liveFraction * estimatedTotalSeconds).toInt().let { computed ->
-                        if (isInteractiveReady) maxOf(computed, requiredBufferSeconds) else computed
-                    }
+                    val bufferedSecs = (liveFraction * estimatedTotalSeconds).toInt().coerceAtLeast(0)
                     publishProgressiveStreamState(
                         ProgressiveStreamState(
                             itemId = item.id,
@@ -4116,14 +4121,42 @@ class BackupAndRestoreOrchestrator(
                 val okMarker = File(stagingDir, "part_%03d.ok".format(nextPart.partIndex))
                 try {
                     runCatching { okMarker.delete() }
-                    val dlRes = backupClient.downloadFileById(
-                        token = botConfig.token,
-                        fileId = nextPart.telegramFileId,
-                        destinationFile = tempPart,
-                        onProgressBytes = { partBytes ->
-                            emitLiveDownloadProgress(nextPart.partIndex, partBytes, forceEmit = false)
+                    val dlRes = if (isVideo || isAudio) {
+                        val localSeekChan = kotlinx.coroutines.channels.Channel<Long>(kotlinx.coroutines.channels.Channel.CONFLATED)
+                        partSeekOffsetChannels[nextPart.partIndex] = localSeekChan
+                        try {
+                            backupClient.downloadFileByIdStreaming(
+                                token = botConfig.token,
+                                fileId = nextPart.telegramFileId,
+                                destinationFile = tempPart,
+                                seekLocalOffsetChannel = localSeekChan,
+                                prefetchTailForHeader = isVideo || parts.size == 1,
+                                onRangeFlushed = { localStart, localEndExclusive ->
+                                    mediaSession?.onPartRangeFlushed(nextPart.partIndex, localStart, localEndExclusive)
+                                },
+                                onProgressBytes = { partBytes ->
+                                    emitLiveDownloadProgress(
+                                        partIndex = nextPart.partIndex,
+                                        partBytes = partBytes,
+                                        forceEmit = false,
+                                        notifySessionLinear = false
+                                    )
+                                }
+                            )
+                        } finally {
+                            partSeekOffsetChannels.remove(nextPart.partIndex)
+                            localSeekChan.close()
                         }
-                    )
+                    } else {
+                        backupClient.downloadFileById(
+                            token = botConfig.token,
+                            fileId = nextPart.telegramFileId,
+                            destinationFile = tempPart,
+                            onProgressBytes = { partBytes ->
+                                emitLiveDownloadProgress(nextPart.partIndex, partBytes, forceEmit = false)
+                            }
+                        )
+                    }
                     when (dlRes) {
                         is TelegramApiResult.Error -> throw AbortPreviewDownloadException(dlRes)
                         is TelegramApiResult.Success -> {

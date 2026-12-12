@@ -137,6 +137,7 @@ data class InAppMediaPreviewState(
     val mimeType: String = "",
     val isLoading: Boolean = false,
     val isBuffering: Boolean = false,
+    val bufferedBytes: Long = 0L,
     val bufferedFraction: Float = 1f,
     val bufferedDurationSeconds: Int = 0,
     val requiredBufferSeconds: Int = 0,
@@ -230,6 +231,23 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
 
     private val verifiedMissingLocalUris = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val verifiedPresentLocalUris = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val collectionSyncPrefs by lazy {
+        appContext.getSharedPreferences("collection_sync_cache", android.content.Context.MODE_PRIVATE)
+    }
+
+    private fun loadPersistedMissingLocalItemIds(): Set<String> {
+        return runCatching {
+            collectionSyncPrefs.getStringSet("missing_local_item_ids", emptySet())?.toSet() ?: emptySet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun persistMissingLocalItemIds(ids: Set<String>) {
+        runCatching {
+            collectionSyncPrefs.edit()
+                .putStringSet("missing_local_item_ids", HashSet(ids))
+                .apply()
+        }
+    }
 
     @Volatile
     private var lastGalleryRefreshAtMs: Long = 0L
@@ -397,6 +415,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     private var activePreviewJob: Job? = null
     private var activeStreamObserverJob: Job? = null
     private val localSyncMutex = kotlinx.coroutines.sync.Mutex()
+    private val galleryScanMutex = kotlinx.coroutines.sync.Mutex()
 
     val systemDiagnostics: StateFlow<List<com.example.data.db.SystemDiagnosticEntity>> = observeDaoOnIo { it.observeRecentDiagnostics() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -473,6 +492,10 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     init {
         locator.startBackgroundAutoBackupEngine()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val cachedMissing = loadPersistedMissingLocalItemIds()
+            if (cachedMissing.isNotEmpty() && _missingLocalItemIds.value.isEmpty() && !hasCompletedInitialMissingScan) {
+                _missingLocalItemIds.value = cachedMissing
+            }
             val initialBackupForm = createInitialBotForm(isBackupBot = true, allowBlockingIo = true)
             if (!backupBotFormTouchedByUser) {
                 _backupBotForm.value = initialBackupForm
@@ -625,38 +648,70 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                             }
                         }
                         if (stillUnverified.isNotEmpty()) {
-                            val probeSemaphore = Semaphore(6)
-                            val probeResults = java.util.Collections.synchronizedMap(HashMap<String, Boolean>(stillUnverified.size))
-                            for (chunk in stillUnverified.chunked(80)) {
-                                coroutineScope {
-                                    chunk.map { dbItem ->
-                                        async(kotlinx.coroutines.Dispatchers.IO) {
-                                            probeSemaphore.withPermit {
-                                                val present = runCatching {
-                                                    locator.orchestrator.isOriginalLocalFilePresent(dbItem)
-                                                }.getOrDefault(false)
-                                                probeResults[dbItem.id] = present
-                                            }
-                                        }
-                                    }.awaitAll()
-                                }
-                                kotlinx.coroutines.yield()
+                            val safSummaries = runCatching { locator.dao.getAllSafNameSizeSummaries() }.getOrDefault(emptyList())
+                            val safDocUris = safSummaries.mapTo(HashSet(safSummaries.size)) { it.docUri }
+                            val safNameSizeKeys = safSummaries.mapNotNullTo(HashSet(safSummaries.size)) {
+                                buildNameSizeKey(it.displayName, it.sizeBytes)
                             }
+                            val hasUnindexedSafFolders = safSummaries.isEmpty() &&
+                                runCatching { locator.dao.countEnabledMonitoredFolders() > 0 }.getOrDefault(false)
+
+                            val needIndividualProbe = ArrayList<BackupItemEntity>(stillUnverified.size)
                             for (dbItem in stillUnverified) {
-                                val present = probeResults[dbItem.id] == true
-                                if (present) {
-                                    verifiedMissingLocalUris.remove(dbItem.sourceUri)
-                                    if (verifiedPresentLocalUris.size < 5_000) {
-                                        verifiedPresentLocalUris[dbItem.sourceUri] = now
-                                    }
-                                    detectedMissingIds.remove(dbItem.id)
-                                } else {
-                                    verifiedPresentLocalUris.remove(dbItem.sourceUri)
-                                    if (dbItem.sourceUri.isNotBlank() && verifiedMissingLocalUris.size < 5_000) {
-                                        verifiedMissingLocalUris.add(dbItem.sourceUri)
+                                val uriStr = dbItem.sourceUri
+                                val nameSizeKey = buildNameSizeKey(dbItem.displayName, dbItem.sizeBytes)
+                                val inSafIndex = uriStr in safDocUris || (nameSizeKey != null && nameSizeKey in safNameSizeKeys)
+                                if (isStandardMediaStoreNonPickerUri(uriStr) && !inSafIndex && !hasUnindexedSafFolders) {
+                                    verifiedPresentLocalUris.remove(uriStr)
+                                    if (uriStr.isNotBlank() && verifiedMissingLocalUris.size < 5_000) {
+                                        verifiedMissingLocalUris.add(uriStr)
                                     }
                                     detectedMissingIds.add(dbItem.id)
-                                    missingCandidateUris.add(dbItem.sourceUri)
+                                    missingCandidateUris.add(uriStr)
+                                } else {
+                                    needIndividualProbe.add(dbItem)
+                                }
+                            }
+
+                            if (needIndividualProbe.isNotEmpty()) {
+                                val immediateSnapshot = detectedMissingIds.toSet()
+                                if (_missingLocalItemIds.value != immediateSnapshot) {
+                                    _missingLocalItemIds.value = immediateSnapshot
+                                    persistMissingLocalItemIds(immediateSnapshot)
+                                }
+                                val probeSemaphore = Semaphore(6)
+                                val probeResults = java.util.Collections.synchronizedMap(HashMap<String, Boolean>(needIndividualProbe.size))
+                                for (chunk in needIndividualProbe.chunked(80)) {
+                                    coroutineScope {
+                                        chunk.map { dbItem ->
+                                            async(kotlinx.coroutines.Dispatchers.IO) {
+                                                probeSemaphore.withPermit {
+                                                    val present = runCatching {
+                                                        locator.orchestrator.isOriginalLocalFilePresent(dbItem)
+                                                    }.getOrDefault(false)
+                                                    probeResults[dbItem.id] = present
+                                                }
+                                            }
+                                        }.awaitAll()
+                                    }
+                                    kotlinx.coroutines.yield()
+                                }
+                                for (dbItem in needIndividualProbe) {
+                                    val present = probeResults[dbItem.id] == true
+                                    if (present) {
+                                        verifiedMissingLocalUris.remove(dbItem.sourceUri)
+                                        if (verifiedPresentLocalUris.size < 5_000) {
+                                            verifiedPresentLocalUris[dbItem.sourceUri] = now
+                                        }
+                                        detectedMissingIds.remove(dbItem.id)
+                                    } else {
+                                        verifiedPresentLocalUris.remove(dbItem.sourceUri)
+                                        if (dbItem.sourceUri.isNotBlank() && verifiedMissingLocalUris.size < 5_000) {
+                                            verifiedMissingLocalUris.add(dbItem.sourceUri)
+                                        }
+                                        detectedMissingIds.add(dbItem.id)
+                                        missingCandidateUris.add(dbItem.sourceUri)
+                                    }
                                 }
                             }
                         }
@@ -713,9 +768,11 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                     if (_missingLocalItemIds.value != nextMissing) {
                         _missingLocalItemIds.value = nextMissing
                     }
+                    persistMissingLocalItemIds(nextMissing)
                     lastMissingVerifyCompletedAtMs = System.currentTimeMillis()
                 }
-
+            }
+            galleryScanMutex.withLock {
                 refreshDeviceGalleryInternal(force = true, skipMissingRecheck = true)
             }
         }
@@ -746,6 +803,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
             if (_missingLocalItemIds.value.isNotEmpty()) {
                 _missingLocalItemIds.value = emptySet()
             }
+            persistMissingLocalItemIds(emptySet())
             return
         }
         val scannedUris = scanned.mapTo(HashSet(scanned.size.coerceAtLeast(1))) { it.uri.toString() }
@@ -788,6 +846,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
             if (_missingLocalItemIds.value != finalSnapshot) {
                 _missingLocalItemIds.value = finalSnapshot
             }
+            persistMissingLocalItemIds(finalSnapshot)
             return
         }
 
@@ -801,12 +860,22 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                 if (verifiedPresentLocalUris.size < 5_000) {
                     verifiedPresentLocalUris[dbItem.sourceUri] = now
                 }
+            } else if (dbItem.sourceUri.startsWith("file://")) {
+                val path = runCatching { Uri.parse(dbItem.sourceUri).path }.getOrNull()
+                if (!path.isNullOrBlank() && File(path).let { it.exists() && it.length() > 0L }) {
+                    verifiedMissingLocalUris.remove(dbItem.sourceUri)
+                    if (verifiedPresentLocalUris.size < 5_000) {
+                        verifiedPresentLocalUris[dbItem.sourceUri] = now
+                    }
+                } else {
+                    needNameSizeOrProbe.add(dbItem)
+                }
             } else {
                 needNameSizeOrProbe.add(dbItem)
             }
         }
 
-        val needIndividualProbe = if (needNameSizeOrProbe.isNotEmpty()) {
+        val afterNameSize = if (needNameSizeOrProbe.isNotEmpty()) {
             val matchedByNameSize = queryPresentMediaStoreNameSizeBatch(needNameSizeOrProbe)
             val remaining = ArrayList<BackupItemEntity>(needNameSizeOrProbe.size)
             for (dbItem in needNameSizeOrProbe) {
@@ -825,7 +894,43 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
             emptyList()
         }
 
+        val needIndividualProbe = if (afterNameSize.isNotEmpty()) {
+            val safSummaries = runCatching { locator.dao.getAllSafNameSizeSummaries() }.getOrDefault(emptyList())
+            val safDocUris = safSummaries.mapTo(HashSet(safSummaries.size)) { it.docUri }
+            val safNameSizeKeys = safSummaries.mapNotNullTo(HashSet(safSummaries.size)) {
+                buildNameSizeKey(it.displayName, it.sizeBytes)
+            }
+            val hasUnindexedSafFolders = safSummaries.isEmpty() &&
+                runCatching { locator.dao.countEnabledMonitoredFolders() > 0 }.getOrDefault(false)
+
+            val slowProbeList = ArrayList<BackupItemEntity>(afterNameSize.size)
+            for (dbItem in afterNameSize) {
+                val uriStr = dbItem.sourceUri
+                val nameSizeKey = buildNameSizeKey(dbItem.displayName, dbItem.sizeBytes)
+                val inSafIndex = uriStr in safDocUris || (nameSizeKey != null && nameSizeKey in safNameSizeKeys)
+                if (isStandardMediaStoreNonPickerUri(uriStr) && !inSafIndex && !hasUnindexedSafFolders) {
+                    verifiedPresentLocalUris.remove(uriStr)
+                    if (uriStr.isNotBlank() && verifiedMissingLocalUris.size < 5_000) {
+                        verifiedMissingLocalUris.add(uriStr)
+                    }
+                    missing.add(dbItem.id)
+                } else {
+                    slowProbeList.add(dbItem)
+                }
+            }
+            slowProbeList
+        } else {
+            emptyList()
+        }
+
+        // Terbitkan hasil batch MediaStore seketika agar label "Hanya Cloud" tidak tertahan probe SAF
         if (needIndividualProbe.isNotEmpty()) {
+            val immediateSnapshot = missing.toSet()
+            if (_missingLocalItemIds.value != immediateSnapshot) {
+                _missingLocalItemIds.value = immediateSnapshot
+                persistMissingLocalItemIds(immediateSnapshot)
+            }
+
             val probeSorted = needIndividualProbe.sortedByDescending {
                 it.status == com.example.data.db.JobStatus.COMPLETED.name ||
                     it.status == com.example.data.db.JobStatus.RESTORED.name
@@ -867,6 +972,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
         if (_missingLocalItemIds.value != finalSnapshot) {
             _missingLocalItemIds.value = finalSnapshot
         }
+        persistMissingLocalItemIds(finalSnapshot)
         lastMissingVerifyCompletedAtMs = System.currentTimeMillis()
     }
 
@@ -900,6 +1006,15 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
     private fun buildNameSizeKey(displayName: String, sizeBytes: Long): String? {
         if (displayName.isBlank() || sizeBytes <= 0L) return null
         return "${displayName.trim().lowercase()}_$sizeBytes"
+    }
+
+    private fun isStandardMediaStoreNonPickerUri(uriStr: String): Boolean {
+        if (!uriStr.startsWith("content://", ignoreCase = true)) return false
+        val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        val authority = parsed.authority?.lowercase() ?: return false
+        if (authority != MediaStore.AUTHORITY) return false
+        val firstSeg = parsed.pathSegments.firstOrNull()?.lowercase()
+        return firstSeg != "picker" && firstSeg != "picker_get_content"
     }
 
     private fun extractMediaStoreMatchTarget(uriStr: String): MediaStoreMatchTarget? {
@@ -1068,8 +1183,8 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
             if (!force && _deviceMediaCandidates.value.isNotEmpty() && (now - lastGalleryRefreshAtMs) < 15_000L) {
                 return@launch
             }
-            if (!force && localSyncMutex.isLocked) return@launch
-            localSyncMutex.withLock {
+            if (!force && galleryScanMutex.isLocked) return@launch
+            galleryScanMutex.withLock {
                 refreshDeviceGalleryInternal(force = force, skipMissingRecheck = false)
             }
         }
@@ -1151,20 +1266,25 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
             }
             if (skipMissingRecheck && (nowMs - lastMissingVerifyCompletedAtMs) < 10_000L) {
                 if (restoredFromLocalIds.isNotEmpty()) {
-                    val currentMissing = _missingLocalItemIds.value
-                    val updatedMissing = currentMissing - restoredFromLocalIds
-                    if (updatedMissing != currentMissing) {
-                        _missingLocalItemIds.value = updatedMissing
+                    localSyncMutex.withLock {
+                        val currentMissing = _missingLocalItemIds.value
+                        val updatedMissing = currentMissing - restoredFromLocalIds
+                        if (updatedMissing != currentMissing) {
+                            _missingLocalItemIds.value = updatedMissing
+                            persistMissingLocalItemIds(updatedMissing)
+                        }
                     }
                 }
             } else {
                 val deletedLocalOnly = locator.preferences.getSnapshot().deletedLocalOnlyUris
-                updateMissingLocalItemIdsInternal(
-                    dbItems = dbSnapshot,
-                    scanned = scanned,
-                    deletedLocalOnlyUris = deletedLocalOnly,
-                    bypassPresentCache = force
-                )
+                localSyncMutex.withLock {
+                    updateMissingLocalItemIdsInternal(
+                        dbItems = dbSnapshot,
+                        scanned = scanned,
+                        deletedLocalOnlyUris = deletedLocalOnly,
+                        bypassPresentCache = force
+                    )
+                }
             }
         }.onFailure { err ->
             val safeReason = SecureTokenStore.redactSecrets(err.message ?: "Gagal menyinkronkan metadata koleksi")
@@ -1854,6 +1974,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                 mimeType = item.mimeType,
                 isLoading = showBlockingLoader,
                 isBuffering = isVideo && !isLocalAvailable,
+                bufferedBytes = if (isLocalAvailable) item.sizeBytes else 0L,
                 bufferedFraction = if (isLocalAvailable) 1f else 0f,
                 bufferedDurationSeconds = 0,
                 requiredBufferSeconds = requiredBufferSec,
@@ -1902,6 +2023,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                             mediaUri = resolvedUri,
                             isLoading = false,
                             isBuffering = prog.isBuffering,
+                            bufferedBytes = prog.bufferedBytes,
                             bufferedFraction = nextBuffered,
                             bufferedDurationSeconds = prog.bufferedDurationSeconds,
                             requiredBufferSeconds = prog.requiredBufferSeconds,
@@ -1930,6 +2052,7 @@ class MainBackupViewModel(application: Application) : AndroidViewModel(applicati
                     mimeType = prepared.mimeType,
                     isLoading = false,
                     isBuffering = false,
+                    bufferedBytes = prepared.localCacheFile?.length() ?: item.sizeBytes,
                     bufferedFraction = 1f,
                     bufferedDurationSeconds = maxOf(cur?.bufferedDurationSeconds ?: 0, requiredBufferSec),
                     requiredBufferSeconds = requiredBufferSec,

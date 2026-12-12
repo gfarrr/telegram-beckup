@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -21,6 +22,8 @@ import androidx.work.WorkManager
 import com.example.backup.BackupAndRestoreOrchestrator
 import com.example.backup.DeleteCollectionMode
 import com.example.backup.MediaDetectionAndScanner
+import com.example.backup.ProgressiveMediaPartSlot
+import com.example.backup.ProgressiveMediaSession
 import com.example.backup.ScanPriority
 import com.example.backup.ScanRequest
 import com.example.backup.ScanTriggerSource
@@ -94,6 +97,21 @@ class Stage8AnrAndMultiSelectTest {
     private lateinit var orchestrator: BackupAndRestoreOrchestrator
     private lateinit var scanner: MediaDetectionAndScanner
     private lateinit var tempRootDir: File
+    private val managedViewModelStores = mutableListOf<androidx.lifecycle.ViewModelStore>()
+
+    private fun createManagedViewModel(): MainBackupViewModel {
+        val store = androidx.lifecycle.ViewModelStore()
+        managedViewModelStores.add(store)
+        return androidx.lifecycle.ViewModelProvider(
+            store,
+            object : androidx.lifecycle.ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
+                    return MainBackupViewModel(context as Application) as T
+                }
+            }
+        )[MainBackupViewModel::class.java]
+    }
 
     private val validToken = "123456789:AAH_stage8_regression_token_1234567"
     private val chatId = 987654321L
@@ -101,6 +119,7 @@ class Stage8AnrAndMultiSelectTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        context.getSharedPreferences("collection_sync_cache", Context.MODE_PRIVATE).edit().clear().commit()
         BackupSyncWorker.getWorkManagerSafe(context)
         BackupSyncWorker.resetSchedulerStateForTesting(context)
         BackupForegroundService.clearRecordedNotifications()
@@ -169,10 +188,16 @@ class Stage8AnrAndMultiSelectTest {
 
     @After
     fun tearDown() {
+        managedViewModelStores.forEach { store ->
+            runCatching { store.clear() }
+        }
+        managedViewModelStores.clear()
+        runBlocking { delay(60L) }
         scanner.stopContinuousBackgroundWatch()
         BackupSyncWorker.resetSchedulerStateForTesting(context)
         ServiceLocator.clearTestOverrides()
         BackupForegroundService.clearRecordedNotifications()
+        context.getSharedPreferences("collection_sync_cache", Context.MODE_PRIVATE).edit().clear().commit()
         db.close()
         tokenStore.clearBackupBotConfig()
         tokenStore.clearLoggingBotConfig()
@@ -282,7 +307,7 @@ class Stage8AnrAndMultiSelectTest {
         )
         db.backupDao().upsertItem(item)
 
-        val vm = MainBackupViewModel(context as Application)
+        val vm = createManagedViewModel()
         delay(200L)
         vm.onAppResumedFromBackground()
         delay(250L)
@@ -1762,7 +1787,7 @@ class Stage8AnrAndMultiSelectTest {
         )
         db.backupDao().upsertItem(item)
 
-        val vm = MainBackupViewModel(context as Application)
+        val vm = createManagedViewModel()
         delay(250L)
         assertFalse(
             "MicroSD video should NOT be marked Cloud Only at startup",
@@ -1832,7 +1857,7 @@ class Stage8AnrAndMultiSelectTest {
             scanned.any { it.uri.toString() == docUri.toString() || it.displayName == "vid_microsd_saf.mp4" }
         )
 
-        val vm = MainBackupViewModel(context as Application)
+        val vm = createManagedViewModel()
         delay(250L)
         vm.onAppResumedFromBackground()
         delay(250L)
@@ -1868,7 +1893,7 @@ class Stage8AnrAndMultiSelectTest {
         )
         db.backupDao().upsertItem(item)
 
-        val vm = MainBackupViewModel(context as Application)
+        val vm = createManagedViewModel()
         delay(250L)
         vm.onAppResumedFromBackground()
         delay(250L)
@@ -2147,6 +2172,251 @@ class Stage8AnrAndMultiSelectTest {
         } finally {
             orchestrator.externalVolumeNamesProvider = null
         }
+    }
+
+    @Test
+    fun `progressive session sparse byte-range unblocks tail moov read immediately before linear completion`() {
+        val totalLen = 2L * 1024L * 1024L
+        val partFile = File(tempRootDir, "sparse_mp4_part_001.bin").apply { delete() }
+        val slot = ProgressiveMediaPartSlot(
+            partIndex = 1,
+            startOffset = 0L,
+            partSizeBytes = totalLen,
+            file = partFile
+        )
+        val seekRequests = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        val session = ProgressiveMediaSession(
+            itemId = "vid_moov_tail",
+            totalBytes = totalLen,
+            slots = listOf(slot),
+            onSeekByteOffsetRequested = { offset -> seekRequests.add(offset) }
+        )
+
+        // Write chunk 0 [0, 256 KB) and tail chunk [1.5 MB, 2.0 MB) sparsely on disk
+        val tailStart = 1536L * 1024L
+        java.io.RandomAccessFile(partFile, "rw").use { raf ->
+            raf.seek(0L)
+            raf.write(ByteArray(256 * 1024) { 0x11 })
+            raf.seek(tailStart)
+            raf.write(ByteArray(512 * 1024) { 0x22 })
+        }
+        session.onPartRangeFlushed(1, 0L, 256L * 1024L)
+        session.onPartRangeFlushed(1, tailStart, totalLen)
+
+        // Grey seekbar stays strictly contiguous from byte 0 (256 KB), not inflated to 100%!
+        assertEquals(256L * 1024L, session.currentContiguousAvailableBytes())
+        assertTrue("Head offset 0 must be buffered", session.isOffsetBuffered(0L))
+        assertTrue("Tail moov offset must be buffered immediately", session.isOffsetBuffered(tailStart + 64L))
+        assertFalse("Unwritten middle hole must NOT report buffered", session.isOffsetBuffered(512L * 1024L))
+
+        val target = session.awaitReadableTarget(tailStart + 64L)
+        assertNotNull("Tail moov read target must return immediately without blocking", target)
+        assertEquals(tailStart + 64L, target!!.fileOffset)
+
+        // Single-part seek hints must also fire across different buckets within the same part
+        session.requestSeekHint(512L * 1024L)
+        session.requestSeekHint(900L * 1024L)
+        assertEquals(listOf(512L * 1024L, 900L * 1024L), seekRequests)
+    }
+
+    @Test
+    fun `downloadFileByIdStreaming fetches tail moov range in parallel before middle sequential chunks complete`() = runBlocking {
+        val fileSize = 1_600_000
+        val payload = ByteArray(fileSize) { idx -> (idx % 251).toByte() }
+        val rangeRequests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val tailFlushedGate = kotlinx.coroutines.CompletableDeferred<LongRange>()
+        val allowMiddleChunks = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val tailStartExpected = 1_048_576L // Chunk 0..3 = 4 * 256 KiB = 1 MiB, last chunk >= 1 MiB
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            if (path.contains("getFile")) {
+                val json = """{"ok":true,"result":{"file_id":"f_mp4","file_path":"vid.mp4","file_size":$fileSize}}""".toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, json.size.toLong())
+                exchange.responseBody.use { it.write(json) }
+                return@createContext
+            }
+            val rangeHdr = exchange.requestHeaders.getFirst("Range").orEmpty()
+            rangeRequests.add(rangeHdr)
+            val nums = rangeHdr.removePrefix("bytes=").split("-")
+            val start = nums[0].toInt()
+            val end = nums[1].toInt().coerceAtMost(fileSize - 1)
+            // Delay chunk 1 (middle sequential chunk) briefly until tail chunk has arrived so test proves parallel tail arrival!
+            if (start == 256 * 1024 && !allowMiddleChunks.isCompleted) {
+                runCatching { kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(1500L) { allowMiddleChunks.await() } } }
+            }
+            val slice = payload.copyOfRange(start, end + 1)
+            exchange.responseHeaders.add("Content-Range", "bytes $start-$end/$fileSize")
+            exchange.sendResponseHeaders(206, slice.size.toLong())
+            exchange.responseBody.use { it.write(slice) }
+        }
+        server.start()
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
+        try {
+            val client = object : TelegramBackupClient() {
+                override fun buildBotUrl(token: String, method: String): String = "$baseUrl/bot$token/$method"
+                override fun buildFileDownloadUrl(token: String, filePath: String): String = "$baseUrl/file/$filePath"
+            }
+            val outFile = File(tempRootDir, "stream_tail_test.mp4")
+            val dlJob = async {
+                client.downloadFileByIdStreaming(
+                    token = "tok",
+                    fileId = "f_mp4",
+                    destinationFile = outFile,
+                    prefetchTailForHeader = true,
+                    onRangeFlushed = { s, e ->
+                        if (s >= tailStartExpected && !tailFlushedGate.isCompleted) {
+                            tailFlushedGate.complete(s until e)
+                        }
+                    }
+                )
+            }
+
+            val tailRange = kotlinx.coroutines.withTimeout(3_000L) { tailFlushedGate.await() }
+            assertEquals("Tail chunk must reach EOF for moov atom", fileSize.toLong(), tailRange.last + 1L)
+            assertTrue("Streaming download must still be finishing middle chunks when tail moov arrives", dlJob.isActive)
+            allowMiddleChunks.complete(Unit)
+
+            val result = dlJob.await()
+            assertTrue(result is com.example.network.TelegramApiResult.Success)
+            assertTrue("Final assembled streaming MP4 must match byte-for-byte", payload.contentEquals(outFile.readBytes()))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `video buffering UI distinguishes initial loading from plain mid-playback spinner and removes fake 10s label`() {
+        val streamUri = Uri.parse("tgstream://preview/vid_buf_test")
+        val videoItem = createSampleItem(
+            id = "vid_buf_test",
+            sourceUri = "deleted_local://screen_rec.mp4",
+            displayName = "screen_rec.mp4",
+            mimeType = "video/mp4",
+            category = BackupCategory.VIDEO.name,
+            status = JobStatus.COMPLETED,
+            sizeBytes = 18_490_000L
+        )
+
+        var hasStartedPlayback by mutableStateOf(false)
+        val bufferingState = InAppMediaPreviewState(
+            item = videoItem,
+            mediaUri = streamUri,
+            isVideo = true,
+            isAudio = false,
+            isLoading = false,
+            isBuffering = true,
+            bufferedBytes = 8_875_200L,
+            bufferedFraction = 0.48f,
+            bufferedDurationSeconds = 10,
+            requiredBufferSeconds = 10,
+            isCompleted = false
+        )
+
+        composeTestRule.setContent {
+            TelegramAutoBackupTheme {
+                androidx.compose.runtime.key(hasStartedPlayback) {
+                    InAppVideoPlayerWithControls(
+                        state = bufferingState,
+                        initialDurationMs = 0L,
+                        initialHasPlaybackStarted = hasStartedPlayback
+                    )
+                }
+            }
+        }
+
+        // 1. Initial buffering: shows initial loading card with real %, NO fake "10/10 dtk", NO mid-playback plain spinner
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("video_inline_buffering_indicator").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("video_mid_buffering_spinner").assertDoesNotExist()
+        composeTestRule.onNodeWithText("10/10", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Memuat vidio (48%)", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("text_video_play_state").assertTextContains("Memuat (48%)", substring = true)
+
+        // 2. Mid-playback rebuffering (after playback started): ONLY plain spinner, NO initial card & NO buffering text!
+        composeTestRule.runOnUiThread {
+            hasStartedPlayback = true
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("video_mid_buffering_spinner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("video_inline_buffering_indicator").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Buffering vidio", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("10/10", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `batch missing local verification flags cloud-only items rapidly and preloads from startup cache`() = runBlocking {
+        // Seed 50 live local files + 100 deleted Cloud-Only MediaStore items
+        val items = ArrayList<BackupItemEntity>(150)
+        for (i in 1..50) {
+            val mediaId = 9800L + i
+            Stage3FakeMediaStoreProvider.addMediaRow(
+                id = mediaId,
+                displayName = "LOCAL_$i.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 4_096L,
+                dateAddedSec = 1_700_000_000L + i,
+                generationAdded = i.toLong(),
+                isPending = 0,
+                createDiskFile = true
+            )
+            items.add(
+                createSampleItem(
+                    id = "local_ok_$i",
+                    sourceUri = "content://media/external/images/media/$mediaId",
+                    displayName = "LOCAL_$i.jpg",
+                    mimeType = "image/jpeg",
+                    category = BackupCategory.PHOTO.name,
+                    status = JobStatus.COMPLETED,
+                    sizeBytes = 4_096L
+                )
+            )
+        }
+        val expectedMissingIds = HashSet<String>(100)
+        for (i in 1..100) {
+            val missingMediaId = 99000L + i
+            val id = "cloud_only_$i"
+            expectedMissingIds.add(id)
+            items.add(
+                createSampleItem(
+                    id = id,
+                    sourceUri = "content://media/external/images/media/$missingMediaId",
+                    displayName = "CLOUD_$i.jpg",
+                    mimeType = "image/jpeg",
+                    category = BackupCategory.PHOTO.name,
+                    status = JobStatus.COMPLETED,
+                    sizeBytes = 8_192L
+                )
+            )
+        }
+        db.backupDao().upsertItemsBatch(items)
+
+        val vm1 = createManagedViewModel()
+        val startMs = System.currentTimeMillis()
+        val deadline = startMs + 3_000L
+        while (vm1.missingLocalItemIds.value.size < expectedMissingIds.size && System.currentTimeMillis() < deadline) {
+            delay(20L)
+        }
+        assertEquals(
+            "All 100 missing MediaStore items must be flagged Cloud Only immediately in batch",
+            expectedMissingIds,
+            vm1.missingLocalItemIds.value
+        )
+
+        // Second ViewModel instance (simulating app relaunch) must preload cached Cloud-Only IDs immediately
+        val vm2 = createManagedViewModel()
+        val cacheDeadline = System.currentTimeMillis() + 500L
+        while (vm2.missingLocalItemIds.value.isEmpty() && System.currentTimeMillis() < cacheDeadline) {
+            delay(10L)
+        }
+        assertEquals(
+            "Startup cache must immediately restore all Cloud-Only IDs on relaunch",
+            expectedMissingIds,
+            vm2.missingLocalItemIds.value
+        )
     }
 
     private fun createSampleItem(

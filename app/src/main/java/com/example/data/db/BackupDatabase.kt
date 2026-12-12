@@ -25,6 +25,12 @@ data class BackupCompletedHashSummary(
     val sizeBytes: Long
 )
 
+data class SafNameSizeSummary(
+    val docUri: String,
+    val displayName: String,
+    val sizeBytes: Long
+)
+
 @Dao
 interface BackupDao {
 
@@ -277,6 +283,12 @@ interface BackupDao {
     // SAF Document Metadata Index (Stage 3)
     @Query("SELECT * FROM saf_document_metadata WHERE treeUri = :treeUri")
     suspend fun getSafMetadataForTree(treeUri: String): List<SafDocumentMetadataEntity>
+
+    @Query("SELECT docUri, displayName, sizeBytes FROM saf_document_metadata")
+    suspend fun getAllSafNameSizeSummaries(): List<SafNameSizeSummary>
+
+    @Query("SELECT COUNT(*) FROM monitored_folders WHERE enabled = 1")
+    suspend fun countEnabledMonitoredFolders(): Int
 
     @Query("SELECT * FROM saf_document_metadata WHERE docUri IN (:docUris)")
     suspend fun getSafMetadataByUris(docUris: List<String>): List<SafDocumentMetadataEntity>

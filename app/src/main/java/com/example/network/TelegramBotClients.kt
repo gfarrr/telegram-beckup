@@ -6,9 +6,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -808,6 +810,386 @@ open class TelegramBackupClient : BaseTelegramBotClient() {
             )
         } finally {
             activeFileDownloads.decrementAndGet()
+        }
+    }
+
+    /**
+     * Unduhan streaming progresif random-access untuk pemutaran pratinjau vidio & musik:
+     * - Menulis chunk secara paralel langsung ke offset target via RandomAccessFile.
+     * - Langsung mem-prefetch chunk paling akhir (tail) secara paralel dengan chunk 0 agar atom `moov` MP4
+     *   yang berada di ujung file langsung terbaca oleh ExoPlayer tanpa menunggu download 100%.
+     * - Menerima sinyal offset seek (on-demand) untuk memprioritaskan chunk yang sedang diminta ExoPlayer.
+     */
+    open suspend fun downloadFileByIdStreaming(
+        token: String,
+        fileId: String,
+        destinationFile: File,
+        seekLocalOffsetChannel: kotlinx.coroutines.channels.ReceiveChannel<Long>? = null,
+        prefetchTailForHeader: Boolean = true,
+        onRangeFlushed: (localStart: Long, localEndExclusive: Long) -> Unit = { _, _ -> },
+        onProgressBytes: (Long) -> Unit = {}
+    ): TelegramApiResult<File> = withContext(Dispatchers.IO) {
+        val clientClass = this@TelegramBackupClient.javaClass
+        val overridesLegacyMethod = clientClass != TelegramBackupClient::class.java && runCatching {
+            val overridesLegacy = clientClass.methods.any {
+                it.name == "downloadFileById" && it.declaringClass != TelegramBackupClient::class.java
+            }
+            val overridesStreaming = clientClass.methods.any {
+                it.name == "downloadFileByIdStreaming" && it.declaringClass != TelegramBackupClient::class.java
+            }
+            overridesLegacy && !overridesStreaming
+        }.getOrDefault(false)
+
+        if (overridesLegacyMethod) {
+            var lastBytes = 0L
+            return@withContext downloadFileById(
+                token = token,
+                fileId = fileId,
+                destinationFile = destinationFile,
+                onProgressBytes = { bytes ->
+                    if (bytes > lastBytes) {
+                        onRangeFlushed(0L, bytes)
+                        lastBytes = bytes
+                    }
+                    onProgressBytes(bytes)
+                }
+            )
+        }
+
+        val concurrentCount = activeFileDownloads.incrementAndGet()
+        try {
+            val getFileUrl = "${buildBotUrl(token, "getFile")}?file_id=$fileId"
+            val getFileReq = Request.Builder().url(getFileUrl).get().build()
+            val fileInfoResult = executeJsonRequest(getFileReq, clientToUse = downloadHttpClient) { resultObj ->
+                RemoteTelegramFileInfo(
+                    filePath = resultObj.getString("file_path"),
+                    fileSize = resultObj.optLong("file_size", -1L)
+                )
+            }
+
+            val fileInfo = when (fileInfoResult) {
+                is TelegramApiResult.Success -> fileInfoResult.data
+                is TelegramApiResult.Error -> return@withContext fileInfoResult
+            }
+
+            val fileUrl = buildFileDownloadUrl(token, fileInfo.filePath)
+            val expectedTotalSize = fileInfo.fileSize
+            val baseSegments = computeDownloadSegmentCount(expectedTotalSize, concurrentCount)
+            val segmentCount = if (prefetchTailForHeader && expectedTotalSize >= 512L * 1024L) {
+                maxOf(baseSegments, 2)
+            } else {
+                baseSegments
+            }
+
+            if (segmentCount > 1 && expectedTotalSize > 0L) {
+                val randomRes = downloadFileSegmentedRandomAccess(
+                    fileUrl = fileUrl,
+                    expectedTotalSize = expectedTotalSize,
+                    segmentCount = segmentCount,
+                    destinationFile = destinationFile,
+                    seekLocalOffsetChannel = seekLocalOffsetChannel,
+                    prefetchTailForHeader = prefetchTailForHeader,
+                    onRangeFlushed = onRangeFlushed,
+                    onProgressBytes = onProgressBytes
+                )
+                if (randomRes is TelegramApiResult.Success) {
+                    return@withContext randomRes
+                }
+                if (randomRes is TelegramApiResult.Error && !randomRes.isRetryable) {
+                    return@withContext randomRes
+                }
+                runCatching { destinationFile.delete() }
+                onProgressBytes(0L)
+            }
+
+            downloadFileSingleStream(
+                fileUrl = fileUrl,
+                destinationFile = destinationFile,
+                onProgressBytes = { bytes ->
+                    if (bytes > 0L) {
+                        onRangeFlushed(0L, bytes)
+                    }
+                    onProgressBytes(bytes)
+                }
+            )
+        } finally {
+            activeFileDownloads.decrementAndGet()
+        }
+    }
+
+    private suspend fun downloadFileSegmentedRandomAccess(
+        fileUrl: String,
+        expectedTotalSize: Long,
+        segmentCount: Int,
+        destinationFile: File,
+        seekLocalOffsetChannel: kotlinx.coroutines.channels.ReceiveChannel<Long>?,
+        prefetchTailForHeader: Boolean,
+        onRangeFlushed: (localStart: Long, localEndExclusive: Long) -> Unit,
+        onProgressBytes: (Long) -> Unit
+    ): TelegramApiResult<File> = withContext(Dispatchers.IO) {
+        val ranges = ArrayList<LongRange>()
+        var cursor = 0L
+        var chunkIdx = 0
+        while (cursor < expectedTotalSize) {
+            val chunkSize = if (chunkIdx < 4) 256L * 1024L else 512L * 1024L
+            val end = minOf(expectedTotalSize - 1L, cursor + chunkSize - 1L)
+            ranges.add(cursor..end)
+            cursor = end + 1L
+            chunkIdx++
+        }
+        if (ranges.size <= 1) {
+            return@withContext downloadFileSingleStream(
+                fileUrl = fileUrl,
+                destinationFile = destinationFile,
+                onProgressBytes = { bytes ->
+                    if (bytes > 0L) {
+                        onRangeFlushed(0L, bytes)
+                    }
+                    onProgressBytes(bytes)
+                }
+            )
+        }
+
+        destinationFile.parentFile?.mkdirs()
+
+        class SegmentedAbortException(val apiError: TelegramApiResult.Error) : RuntimeException(apiError.description)
+
+        val seg0Req = Request.Builder()
+            .url(fileUrl)
+            .header("Range", "bytes=${ranges[0].first}-${ranges[0].last}")
+            .get()
+            .build()
+        val call0 = downloadHttpClient.newCall(seg0Req)
+        val completionHandle0 = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { call0.cancel() }
+            }
+        }
+
+        try {
+            call0.execute().use { response0 ->
+                currentCoroutineContext().ensureActive()
+                if (!response0.isSuccessful) {
+                    return@withContext TelegramApiResult.Error(
+                        httpCode = response0.code,
+                        errorCode = response0.code,
+                        description = "Gagal mengunduh bagian file dari Telegram (HTTP ${response0.code})",
+                        isRetryable = response0.code == 429 || response0.code >= 500 || response0.code == 416
+                    )
+                }
+
+                val body0 = response0.body ?: return@withContext TelegramApiResult.Error(
+                    httpCode = response0.code,
+                    errorCode = -1,
+                    description = "Respons unduhan file kosong.",
+                    isRetryable = true
+                )
+
+                if (response0.code == 200) {
+                    streamBodyToNewFile(body0, destinationFile) { bytes ->
+                        if (bytes > 0L) {
+                            onRangeFlushed(0L, bytes)
+                        }
+                        onProgressBytes(bytes)
+                    }
+                    return@withContext TelegramApiResult.Success(destinationFile)
+                }
+
+                val parsedRange = parseContentRangeStartAndTotal(response0.header("Content-Range"))
+                if (response0.code != 206 || parsedRange == null || parsedRange.first != 0L || parsedRange.second != expectedTotalSize) {
+                    return@withContext TelegramApiResult.Error(
+                        httpCode = response0.code,
+                        errorCode = -1,
+                        description = "Server tidak mengembalikan Content-Range yang konsisten.",
+                        isRetryable = true
+                    )
+                }
+
+                val queueLock = Any()
+                val rafLock = Any()
+                // 0 = pending, 1 = in-flight, 2 = completed
+                val chunkStates = IntArray(ranges.size).apply { this[0] = 1 }
+                val priorityQueue = ArrayDeque<Int>()
+                if (prefetchTailForHeader && ranges.size >= 2) {
+                    priorityQueue.addLast(ranges.lastIndex)
+                }
+                var sequentialCursor = 1
+                val totalDownloadedAtomic = AtomicLong(0L)
+                val workerFailure = AtomicReference<Throwable?>(null)
+
+                fun findChunkIndexForOffset(localOffset: Long): Int? {
+                    if (localOffset < 0L || localOffset >= expectedTotalSize) return null
+                    var lo = 0
+                    var hi = ranges.lastIndex
+                    while (lo <= hi) {
+                        val mid = (lo + hi) ushr 1
+                        val r = ranges[mid]
+                        when {
+                            localOffset < r.first -> hi = mid - 1
+                            localOffset > r.last -> lo = mid + 1
+                            else -> return mid
+                        }
+                    }
+                    return null
+                }
+
+                RandomAccessFile(destinationFile, "rw").use { raf ->
+                    coroutineScope {
+                        val seekCollectorJob = if (seekLocalOffsetChannel != null) {
+                            launch(Dispatchers.IO) {
+                                for (requestedLocalOffset in seekLocalOffsetChannel) {
+                                    val targetIdx = findChunkIndexForOffset(requestedLocalOffset) ?: continue
+                                    synchronized(queueLock) {
+                                        if (targetIdx in 1 until ranges.size && chunkStates[targetIdx] == 0) {
+                                            priorityQueue.addLast(targetIdx)
+                                        }
+                                        val nextIdx = targetIdx + 1
+                                        if (nextIdx in 1 until ranges.size && chunkStates[nextIdx] == 0) {
+                                            priorityQueue.addLast(nextIdx)
+                                        }
+                                    }
+                                }
+                            }
+                        } else null
+
+                        suspend fun runRandomWorker() {
+                            while (workerFailure.get() == null) {
+                                currentCoroutineContext().ensureActive()
+                                val idx = synchronized(queueLock) {
+                                    var chosen: Int? = null
+                                    while (priorityQueue.isNotEmpty()) {
+                                        val cand = priorityQueue.removeFirst()
+                                        if (cand in 1 until ranges.size && chunkStates[cand] == 0) {
+                                            chosen = cand
+                                            break
+                                        }
+                                    }
+                                    if (chosen == null) {
+                                        while (sequentialCursor < ranges.size && chunkStates[sequentialCursor] != 0) {
+                                            sequentialCursor++
+                                        }
+                                        if (sequentialCursor < ranges.size) {
+                                            chosen = sequentialCursor++
+                                        }
+                                    }
+                                    if (chosen != null) {
+                                        chunkStates[chosen] = 1
+                                    }
+                                    chosen
+                                } ?: break
+
+                                val res = downloadByteRangeToBytes(
+                                    fileUrl = fileUrl,
+                                    range = ranges[idx]
+                                )
+                                when (res) {
+                                    is TelegramApiResult.Error -> {
+                                        workerFailure.compareAndSet(null, SegmentedAbortException(res))
+                                        return
+                                    }
+                                    is TelegramApiResult.Success -> {
+                                        val startOff = ranges[idx].first
+                                        val bytes = res.data
+                                        synchronized(rafLock) {
+                                            raf.seek(startOff)
+                                            raf.write(bytes)
+                                        }
+                                        synchronized(queueLock) {
+                                            chunkStates[idx] = 2
+                                        }
+                                        onRangeFlushed(startOff, startOff + bytes.size)
+                                        onProgressBytes(totalDownloadedAtomic.addAndGet(bytes.size.toLong()))
+                                    }
+                                }
+                            }
+                        }
+
+                        // Segera jalankan pekerja paralel (worker 1 langsung mengunduh chunk tail `moov`!)
+                        val trailingWorkers = (1 until segmentCount).map {
+                            async(Dispatchers.IO) { runRandomWorker() }
+                        }
+
+                        var chunk0Written = 0L
+                        var lastReported0 = 0L
+                        val buffer = ByteArray(64 * 1024)
+                        body0.byteStream().use { input0 ->
+                            var read: Int
+                            while (input0.read(buffer).also { read = it } != -1) {
+                                currentCoroutineContext().ensureActive()
+                                if (workerFailure.get() != null) break
+                                val writeStart = chunk0Written
+                                synchronized(rafLock) {
+                                    raf.seek(writeStart)
+                                    raf.write(buffer, 0, read)
+                                }
+                                chunk0Written += read
+                                val step = if (lastReported0 == 0L) 32 * 1024L else 64 * 1024L
+                                if (chunk0Written - lastReported0 >= step) {
+                                    val delta = chunk0Written - lastReported0
+                                    onRangeFlushed(lastReported0, chunk0Written)
+                                    onProgressBytes(totalDownloadedAtomic.addAndGet(delta))
+                                    lastReported0 = chunk0Written
+                                }
+                            }
+                        }
+                        if (chunk0Written > lastReported0) {
+                            val delta = chunk0Written - lastReported0
+                            onRangeFlushed(lastReported0, chunk0Written)
+                            onProgressBytes(totalDownloadedAtomic.addAndGet(delta))
+                        }
+
+                        workerFailure.get()?.let { throw it }
+
+                        val expectedSeg0Len = (ranges[0].last - ranges[0].first) + 1L
+                        if (chunk0Written != expectedSeg0Len) {
+                            throw IOException("Panjang segmen awal tidak sesuai ($chunk0Written vs $expectedSeg0Len).")
+                        }
+                        synchronized(queueLock) {
+                            chunkStates[0] = 2
+                        }
+
+                        // Setelah chunk 0 selesai, bantu worker paralel menarik chunk tersisa secara berurutan
+                        val headWorker = async(Dispatchers.IO) { runRandomWorker() }
+                        headWorker.await()
+                        trailingWorkers.awaitAll()
+                        seekCollectorJob?.cancel()
+                        workerFailure.get()?.let { throw it }
+
+                        val missingChunkIdx = synchronized(queueLock) {
+                            chunkStates.indexOfFirst { it != 2 }
+                        }
+                        if (missingChunkIdx >= 0) {
+                            throw IOException("Micro-chunk #$missingChunkIdx belum selesai diunduh.")
+                        }
+                        val finalDiskLen = synchronized(rafLock) { raf.length() }
+                        if (finalDiskLen != expectedTotalSize) {
+                            throw IOException("Ukuran file stream akhir tidak cocok ($finalDiskLen vs $expectedTotalSize).")
+                        }
+                        return@coroutineScope TelegramApiResult.Success(destinationFile)
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            runCatching { destinationFile.delete() }
+            throw ce
+        } catch (abort: SegmentedAbortException) {
+            runCatching { destinationFile.delete() }
+            return@withContext abort.apiError
+        } catch (e: IOException) {
+            if (!currentCoroutineContext().isActive) {
+                runCatching { destinationFile.delete() }
+                throw CancellationException("Unduhan dibatalkan oleh pengguna", e)
+            }
+            evictIdleConnectionsQuietly(downloadHttpClient)
+            runCatching { destinationFile.delete() }
+            return@withContext TelegramApiResult.Error(
+                httpCode = 0,
+                errorCode = -1,
+                description = "Gangguan jaringan saat mengunduh segmen stream: ${SecureTokenStore.redactSecrets(e.message)}",
+                isRetryable = true
+            )
+        } finally {
+            completionHandle0?.dispose()
         }
     }
 

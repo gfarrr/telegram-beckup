@@ -779,6 +779,7 @@ fun BufferedSeekBarWithGrayShadow(
 fun InAppVideoPlayerWithControls(
     state: InAppMediaPreviewState,
     initialDurationMs: Long = 0L,
+    initialHasPlaybackStarted: Boolean = state.isCompleted,
     onSeekRequestToFraction: (Float) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -795,10 +796,12 @@ fun InAppVideoPlayerWithControls(
     var boundUri by remember(itemId) { mutableStateOf<Uri?>(null) }
     var isExoBuffering by remember(itemId) { mutableStateOf(false) }
     var showDelayedExoBuffering by remember(itemId) { mutableStateOf(false) }
+    var hasPlaybackStarted by remember(itemId) { mutableStateOf(initialHasPlaybackStarted || state.isCompleted) }
     var hasPlayerError by remember(itemId) { mutableStateOf(false) }
     var isWaitingForSeekBuffer by remember(itemId) { mutableStateOf(false) }
     var lastSeekWasLocalBuffered by remember(itemId) { mutableStateOf(false) }
     var isPlaying by remember(itemId) { mutableStateOf(false) }
+    var playWhenReadyState by remember(itemId) { mutableStateOf(true) }
     var durationMs by remember(itemId) { mutableLongStateOf(initialDurationMs.coerceAtLeast(0L)) }
     var currentPosMs by remember(itemId) { mutableLongStateOf(0L) }
     var exoBufferedMs by remember(itemId) { mutableLongStateOf(0L) }
@@ -810,19 +813,35 @@ fun InAppVideoPlayerWithControls(
         else -> state.bufferedFraction.coerceIn(0f, 1f)
     }
 
-    LaunchedEffect(isExoBuffering, state.isCompleted, isWaitingForSeekBuffer, lastSeekWasLocalBuffered) {
+    LaunchedEffect(
+        isExoBuffering,
+        state.isCompleted,
+        isWaitingForSeekBuffer,
+        lastSeekWasLocalBuffered,
+        hasPlaybackStarted
+    ) {
         if (!isExoBuffering || state.isCompleted) {
             showDelayedExoBuffering = false
-        } else if (isWaitingForSeekBuffer) {
+        } else if (!hasPlaybackStarted || isWaitingForSeekBuffer) {
             showDelayedExoBuffering = true
         } else {
-            delay(if (lastSeekWasLocalBuffered) 950L else 350L)
+            delay(if (lastSeekWasLocalBuffered) 950L else 320L)
             showDelayedExoBuffering = isExoBuffering
         }
     }
 
     DisposableEffect(exoPlayer, itemId) {
         val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                hasPlaybackStarted = true
+                isExoBuffering = false
+                showDelayedExoBuffering = false
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                playWhenReadyState = playWhenReady
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
@@ -835,11 +854,15 @@ fun InAppVideoPlayerWithControls(
                         hasPlayerError = false
                         val d = exoPlayer.duration
                         if (d > 0L) durationMs = d
+                        if (exoPlayer.playWhenReady && (exoPlayer.isPlaying || exoPlayer.currentPosition > 0L)) {
+                            hasPlaybackStarted = true
+                        }
                     }
                     Player.STATE_ENDED -> {
                         isExoBuffering = false
                         isWaitingForSeekBuffer = false
                         isPlaying = false
+                        playWhenReadyState = false
                         if (durationMs > 0L) {
                             currentPosMs = durationMs
                             seekSliderMs = durationMs.toFloat()
@@ -853,6 +876,9 @@ fun InAppVideoPlayerWithControls(
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (playing) {
+                    hasPlaybackStarted = true
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -860,6 +886,7 @@ fun InAppVideoPlayerWithControls(
                 isExoBuffering = false
                 isWaitingForSeekBuffer = false
                 isPlaying = false
+                playWhenReadyState = false
             }
         }
         exoPlayer.addListener(listener)
@@ -881,6 +908,7 @@ fun InAppVideoPlayerWithControls(
             boundUri = mediaUri
             hasPlayerError = false
             isExoBuffering = !state.isCompleted
+            playWhenReadyState = true
             exoPlayer.setMediaItem(MediaItem.fromUri(mediaUri))
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
@@ -904,11 +932,16 @@ fun InAppVideoPlayerWithControls(
         }
         exoPlayer.seekTo(clampedMs)
         exoPlayer.playWhenReady = true
+        playWhenReadyState = true
     }
 
     LaunchedEffect(exoPlayer, isUserSeeking) {
         while (isActive) {
             val playingNow = exoPlayer.isPlaying
+            val pwrNow = exoPlayer.playWhenReady
+            if (pwrNow != playWhenReadyState) {
+                playWhenReadyState = pwrNow
+            }
             if (!isUserSeeking) {
                 val dur = exoPlayer.duration
                 if (dur > 0L && dur != durationMs) durationMs = dur
@@ -917,6 +950,9 @@ fun InAppVideoPlayerWithControls(
                 if (clampedPos != currentPosMs) {
                     currentPosMs = clampedPos
                     seekSliderMs = clampedPos.toFloat()
+                }
+                if (playingNow && clampedPos > 0L) {
+                    hasPlaybackStarted = true
                 }
                 val bufPos = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 if (bufPos != exoBufferedMs) {
@@ -930,7 +966,12 @@ fun InAppVideoPlayerWithControls(
         }
     }
 
-    val showBuffering = mediaUri == null || state.isBuffering || (!state.isCompleted && (showDelayedExoBuffering || isWaitingForSeekBuffer))
+    val showBuffering = !state.isCompleted && (
+        mediaUri == null ||
+            (!hasPlaybackStarted && (state.isBuffering || isExoBuffering || showDelayedExoBuffering)) ||
+            (hasPlaybackStarted && (state.isBuffering || showDelayedExoBuffering || isWaitingForSeekBuffer))
+        )
+    val showPauseAction = !hasPlayerError && (isPlaying || (playWhenReadyState && showBuffering))
 
     Column(
         modifier = Modifier
@@ -977,36 +1018,63 @@ fun InAppVideoPlayerWithControls(
             }
 
             if (showBuffering && !hasPlayerError) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (glass.isDark) Color(0xCC040B16) else glass.dialogSurface.copy(alpha = 0.94f))
-                        .border(
-                            1.dp,
-                            if (glass.isDark) glass.glassBorderTop else glass.fieldBorder,
-                            RoundedCornerShape(16.dp)
+                if (!hasPlaybackStarted) {
+                    // Buffering AWAL sebelum frame pertama vidio mulai diputar (progress asli, tanpa angka detik palsu)
+                    val pct = (effectiveBufferedFraction * 100f).toInt().coerceIn(0, 100)
+                    val downloadedBytes = state.bufferedBytes.coerceAtLeast(0L)
+                    val totalBytes = state.item.sizeBytes.coerceAtLeast(0L)
+                    val byteSummary = if (downloadedBytes > 0L && totalBytes > 0L) {
+                        val dlMb = String.format(java.util.Locale.getDefault(), "%.1f", downloadedBytes / (1024f * 1024f))
+                        val totalMb = String.format(java.util.Locale.getDefault(), "%.1f", totalBytes / (1024f * 1024f))
+                        "$dlMb / $totalMb MB • Memutar otomatis saat siap"
+                    } else if (mediaUri == null || pct <= 0) {
+                        "Mengambil metadata & awal vidio..."
+                    } else {
+                        "Memutar otomatis saat buffer siap"
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (glass.isDark) Color(0xCC040B16) else glass.dialogSurface.copy(alpha = 0.94f))
+                            .border(
+                                1.dp,
+                                if (glass.isDark) glass.glassBorderTop else glass.fieldBorder,
+                                RoundedCornerShape(16.dp)
+                            )
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("video_inline_buffering_indicator")
+                    ) {
+                        CircularProgressIndicator(
+                            color = glass.accentCyan,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(30.dp)
                         )
-                        .padding(horizontal = 20.dp, vertical = 14.dp)
-                        .testTag("video_inline_buffering_indicator")
-                ) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = if (mediaUri == null || pct <= 0) {
+                                "Menyiapkan pratinjau vidio..."
+                            } else {
+                                "Memuat vidio ($pct%)..."
+                            },
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = glass.textPrimary
+                        )
+                        Text(
+                            text = byteSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = glass.textSecondary
+                        )
+                    }
+                } else {
+                    // Buffering TENGAH PEMUTARAN (koneksi lambat saat vidio sudah berjalan):
+                    // Hanya spinner polos saja tanpa kartu maupun kalimat buffering 10/10 dtk.
                     CircularProgressIndicator(
-                        color = glass.accentCyan,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(30.dp)
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val targetSec = state.requiredBufferSeconds.coerceAtLeast(10)
-                    val curSec = state.bufferedDurationSeconds.coerceAtMost(targetSec)
-                    Text(
-                        text = "Buffering vidio ($curSec/${targetSec} dtk)...",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        color = glass.textPrimary
-                    )
-                    Text(
-                        text = "Otomatis memutar mulus via ExoPlayer",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = glass.textSecondary
+                        color = Color.White.copy(alpha = 0.92f),
+                        strokeWidth = 3.dp,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("video_mid_buffering_spinner")
                     )
                 }
             }
@@ -1044,6 +1112,7 @@ fun InAppVideoPlayerWithControls(
                 )
                 val statusText = when {
                     hasPlayerError -> "Gagal Memuat (Ketuk Putar)"
+                    showBuffering && !hasPlaybackStarted -> "Memuat (${(effectiveBufferedFraction * 100).toInt()}%)"
                     showBuffering -> "Buffering (${(effectiveBufferedFraction * 100).toInt()}%)"
                     isPlaying -> "Sedang Memutar"
                     else -> "Dijeda"
@@ -1091,11 +1160,12 @@ fun InAppVideoPlayerWithControls(
                 )
 
                 LiquidGlassButton(
-                    text = if (isPlaying) "Pause" else "Putar",
-                    icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    text = if (showPauseAction) "Pause" else "Putar",
+                    icon = if (showPauseAction) Icons.Default.Pause else Icons.Default.PlayArrow,
                     onClick = {
-                        if (exoPlayer.isPlaying) {
+                        if (exoPlayer.isPlaying || (playWhenReadyState && showBuffering)) {
                             exoPlayer.pause()
+                            playWhenReadyState = false
                         } else if (mediaUri != null) {
                             if (hasPlayerError) {
                                 hasPlayerError = false
@@ -1107,6 +1177,7 @@ fun InAppVideoPlayerWithControls(
                                 currentPosMs = 0L
                                 seekSliderMs = 0f
                             }
+                            playWhenReadyState = true
                             exoPlayer.play()
                         }
                     },

@@ -4311,11 +4311,13 @@ class BackupSyncWorker(
             if (context != null) {
                 runCatching {
                     val wm = getWorkManagerSafe(context)
-                    wm.cancelUniqueWork(WORK_MEDIA_EVENT)
-                    wm.cancelUniqueWork(WORK_MEDIA_IMMEDIATE_SCAN)
-                    wm.cancelUniqueWork(WORK_PERIODIC_RECONCILIATION)
-                    wm.cancelUniqueWork(WORK_SAF_RECONCILIATION)
-                    wm.cancelUniqueWork(WORK_PENDING_RECOVERY)
+                    wm.cancelUniqueWork(WORK_MEDIA_EVENT).result.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    wm.cancelUniqueWork(WORK_MEDIA_IMMEDIATE_SCAN).result.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    wm.cancelUniqueWork(WORK_PERIODIC_RECONCILIATION).result.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    wm.cancelUniqueWork(WORK_SAF_RECONCILIATION).result.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    wm.cancelUniqueWork(WORK_PENDING_RECOVERY).result.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    wm.cancelAllWork().result.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    wm.pruneWork().result.get(2, java.util.concurrent.TimeUnit.SECONDS)
                 }
                 runCatching {
                     context.applicationContext

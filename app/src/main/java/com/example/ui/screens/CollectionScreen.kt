@@ -148,7 +148,7 @@ import kotlinx.coroutines.withContext
 // - Jam Oranye: Sedang dalam proses
 // - Awan Backup Biru: Belum di-backup (Hanya di Lokal)
 private val BadgeGreenColor = Color(0xFF10B981)
-private val BadgeCloudOnlyColor = Color(0xFF2DD4BF)
+private val BadgeCloudOnlyColor = Color(0xFF22D3EE)
 private val BadgeOrangeColor = Color(0xFFF59E0B)
 private val BadgeBlueColor = Color(0xFF38BDF8)
 

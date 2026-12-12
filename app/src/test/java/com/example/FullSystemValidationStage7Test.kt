@@ -134,6 +134,7 @@ class FullSystemValidationStage7Test {
     @After
     fun tearDown() {
         runCatching { mediaScanner.stopContinuousBackgroundWatch() }
+        runCatching { BackupSyncWorker.resetSchedulerTrackingForTesting(context) }
         ServiceLocator.clearTestOverrides()
         CollectionCoverMemoryCache.clear()
         UniversalFileFormatResolver.clearCache()

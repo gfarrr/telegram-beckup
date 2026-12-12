@@ -76,11 +76,115 @@ class ProgressiveMediaPartSlot(
     val partSizeBytes: Long,
     val file: File
 ) {
+    private val rangeLock = Any()
+    private val writtenRanges = ArrayList<LongRange>()
+
     @Volatile
     var downloadedBytes: Long = 0L
 
     @Volatile
+    var contiguousFromZeroBytes: Long = 0L
+
+    @Volatile
     var isCompleted: Boolean = false
+
+    fun recordLinearProgress(flushedBytes: Long) {
+        val safe = flushedBytes.coerceAtLeast(0L)
+        if (safe > 0L) {
+            recordWrittenRange(0L, safe)
+        } else {
+            downloadedBytes = maxOf(downloadedBytes, 0L)
+        }
+    }
+
+    fun recordWrittenRange(startLocal: Long, endLocalExclusive: Long) {
+        val safeStart = startLocal.coerceAtLeast(0L)
+        val safeEnd = endLocalExclusive - 1L
+        if (safeEnd < safeStart) return
+
+        synchronized(rangeLock) {
+            var mergedStart = safeStart
+            var mergedEnd = safeEnd
+            val next = ArrayList<LongRange>(writtenRanges.size + 1)
+            var inserted = false
+            for (existing in writtenRanges) {
+                if (existing.last + 1L < mergedStart) {
+                    next.add(existing)
+                } else if (mergedEnd + 1L < existing.first) {
+                    if (!inserted) {
+                        next.add(mergedStart..mergedEnd)
+                        inserted = true
+                    }
+                    next.add(existing)
+                } else {
+                    mergedStart = minOf(mergedStart, existing.first)
+                    mergedEnd = maxOf(mergedEnd, existing.last)
+                }
+            }
+            if (!inserted) {
+                next.add(mergedStart..mergedEnd)
+            }
+            writtenRanges.clear()
+            writtenRanges.addAll(next)
+
+            var total = 0L
+            for (r in writtenRanges) {
+                total += (r.last - r.first) + 1L
+            }
+            downloadedBytes = maxOf(downloadedBytes, total)
+            val firstRange = writtenRanges.firstOrNull()
+            contiguousFromZeroBytes = if (firstRange != null && firstRange.first == 0L) {
+                firstRange.last + 1L
+            } else {
+                0L
+            }
+        }
+    }
+
+    fun markCompleted(finalPartLength: Long) {
+        val safe = maxOf(downloadedBytes, finalPartLength)
+        if (safe > 0L) {
+            recordWrittenRange(0L, safe)
+        }
+        downloadedBytes = safe
+        contiguousFromZeroBytes = maxOf(contiguousFromZeroBytes, safe)
+        isCompleted = true
+    }
+
+    fun currentContiguousFromZero(): Long {
+        if (isCompleted) {
+            return if (partSizeBytes > 0L) maxOf(partSizeBytes, downloadedBytes) else downloadedBytes
+        }
+        synchronized(rangeLock) {
+            return if (writtenRanges.isNotEmpty()) {
+                contiguousFromZeroBytes
+            } else {
+                downloadedBytes
+            }
+        }
+    }
+
+    fun availableContiguousLengthFrom(localOffset: Long, diskLen: Long): Long {
+        if (localOffset < 0L) return 0L
+        if (isCompleted) {
+            val len = maxOf(downloadedBytes, diskLen)
+            return (len - localOffset).coerceAtLeast(0L)
+        }
+        synchronized(rangeLock) {
+            if (writtenRanges.isEmpty()) {
+                val flushedLen = minOf(downloadedBytes, diskLen)
+                return (flushedLen - localOffset).coerceAtLeast(0L)
+            }
+            for (r in writtenRanges) {
+                if (localOffset in r) {
+                    val endExclusive = minOf(r.last + 1L, diskLen)
+                    return (endExclusive - localOffset).coerceAtLeast(0L)
+                }
+                if (r.first > localOffset) break
+            }
+            return 0L
+        }
+    }
 }
 
 /**
@@ -108,7 +212,7 @@ class ProgressiveMediaSession(
         private set
 
     @Volatile
-    private var lastRequestedSeekPartIndex: Int = -1
+    private var lastRequestedSeekBucket: Long = -1L
 
     @Volatile
     var seekMapCalibrator: SeekMapCalibrator? = null
@@ -151,7 +255,8 @@ class ProgressiveMediaSession(
         if (byteOffset < 0L) return false
         val slot = findSlotForOffset(byteOffset) ?: return false
         val localOff = (byteOffset - slot.startOffset).coerceAtLeast(0L)
-        return slot.isCompleted || localOff < slot.downloadedBytes
+        val diskLen = if (slot.isCompleted) Long.MAX_VALUE else if (slot.file.exists()) slot.file.length() else 0L
+        return slot.availableContiguousLengthFrom(localOff, diskLen) > 0L
     }
 
     fun isTimeFractionBuffered(fraction: Float): Boolean {
@@ -180,8 +285,15 @@ class ProgressiveMediaSession(
 
     fun onPartProgress(partIndex: Int, flushedBytes: Long) {
         val slot = slots.firstOrNull { it.partIndex == partIndex } ?: return
-        val clamped = flushedBytes.coerceAtLeast(slot.downloadedBytes)
-        slot.downloadedBytes = clamped
+        slot.recordLinearProgress(flushedBytes)
+        synchronized(lock) {
+            lock.notifyAll()
+        }
+    }
+
+    fun onPartRangeFlushed(partIndex: Int, localStart: Long, localEndExclusive: Long) {
+        val slot = slots.firstOrNull { it.partIndex == partIndex } ?: return
+        slot.recordWrittenRange(localStart, localEndExclusive)
         synchronized(lock) {
             lock.notifyAll()
         }
@@ -189,8 +301,7 @@ class ProgressiveMediaSession(
 
     fun onPartCompleted(partIndex: Int, finalPartLength: Long) {
         val slot = slots.firstOrNull { it.partIndex == partIndex } ?: return
-        slot.downloadedBytes = maxOf(slot.downloadedBytes, finalPartLength)
-        slot.isCompleted = true
+        slot.markCompleted(finalPartLength)
         synchronized(lock) {
             lock.notifyAll()
         }
@@ -219,8 +330,9 @@ class ProgressiveMediaSession(
 
     fun requestSeekHint(byteOffset: Long) {
         val slot = findSlotForOffset(byteOffset) ?: return
-        if (!slot.isCompleted && lastRequestedSeekPartIndex != slot.partIndex) {
-            lastRequestedSeekPartIndex = slot.partIndex
+        val bucket = (byteOffset.coerceAtLeast(0L)) / (128L * 1024L)
+        if (!slot.isCompleted && lastRequestedSeekBucket != bucket) {
+            lastRequestedSeekBucket = bucket
             runCatching { onSeekByteOffsetRequested?.invoke(byteOffset) }
         }
     }
@@ -235,7 +347,7 @@ class ProgressiveMediaSession(
                 val len = if (slot.partSizeBytes > 0L) slot.partSizeBytes else slot.downloadedBytes
                 contiguous += len
             } else {
-                contiguous += slot.downloadedBytes
+                contiguous += slot.currentContiguousFromZero()
                 break
             }
         }
@@ -289,13 +401,7 @@ class ProgressiveMediaSession(
 
             val localOffset = (position - slot.startOffset).coerceAtLeast(0L)
             val diskLen = if (slot.file.exists()) slot.file.length() else 0L
-            val flushedLen = if (slot.isCompleted) {
-                maxOf(slot.downloadedBytes, diskLen)
-            } else {
-                minOf(slot.downloadedBytes, diskLen)
-            }
-
-            val availInSlot = (flushedLen - localOffset).coerceAtLeast(0L)
+            val availInSlot = slot.availableContiguousLengthFrom(localOffset, diskLen)
             if (availInSlot > 0L && slot.file.exists()) {
                 return ReadTarget(
                     file = slot.file,
@@ -306,16 +412,19 @@ class ProgressiveMediaSession(
             }
 
             // Jika part sudah selesai penuh dan fileOffset melebihi panjang part, cek part berikutnya atau EOF
-            if (slot.isCompleted && localOffset >= flushedLen) {
+            if (slot.isCompleted && localOffset >= maxOf(slot.downloadedBytes, diskLen)) {
                 val nextSlot = slots.firstOrNull { it.partIndex > slot.partIndex }
                 if (nextSlot == null) {
                     return null
                 }
             }
 
-            if (!slot.isCompleted && lastRequestedSeekPartIndex != slot.partIndex) {
-                lastRequestedSeekPartIndex = slot.partIndex
-                runCatching { onSeekByteOffsetRequested?.invoke(position) }
+            if (!slot.isCompleted) {
+                val bucket = (position.coerceAtLeast(0L)) / (128L * 1024L)
+                if (lastRequestedSeekBucket != bucket) {
+                    lastRequestedSeekBucket = bucket
+                    runCatching { onSeekByteOffsetRequested?.invoke(position) }
+                }
             }
 
             synchronized(lock) {
@@ -323,8 +432,7 @@ class ProgressiveMediaSession(
                     return@synchronized
                 }
                 val recheckDisk = if (slot.file.exists()) slot.file.length() else 0L
-                val recheckFlushed = if (slot.isCompleted) maxOf(slot.downloadedBytes, recheckDisk) else minOf(slot.downloadedBytes, recheckDisk)
-                if (recheckFlushed > localOffset) {
+                if (slot.availableContiguousLengthFrom(localOffset, recheckDisk) > 0L) {
                     return@synchronized
                 }
                 try {
